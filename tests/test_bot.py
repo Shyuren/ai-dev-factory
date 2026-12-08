@@ -1,0 +1,415 @@
+"""Telegram、主入口及队列测试：Mock 网络/Git/CLI，仅写入临时文档。"""
+
+import asyncio
+from pathlib import Path
+import re
+import signal
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import httpx
+import pytest
+from telegram import Update
+from telegram.ext import ApplicationHandlerStop, CommandHandler, TypeHandler
+
+from orchestrator.bot import (
+    Milestone, MilestoneKind, TelegramBot, format_milestone, message_chunks,
+)
+from orchestrator.main import process_request, run
+from orchestrator.scheduler import (
+    Alert, ProcessResult, QueuedTask, Scheduler, TaskResult, Worktree,
+)
+
+
+@pytest.fixture(autouse=True)
+def no_network(monkeypatch):
+    monkeypatch.setattr(httpx.AsyncClient, "send", AsyncMock(side_effect=AssertionError("real network forbidden")))
+
+
+@pytest.fixture
+def application():
+    app = Mock()
+    for name in ("initialize", "start", "stop", "shutdown"):
+        setattr(app, name, AsyncMock())
+    app.bot.send_message = AsyncMock()
+    app.updater.start_polling = AsyncMock()
+    app.updater.stop = AsyncMock()
+    return app
+
+
+@pytest.fixture
+def scheduler(remote_config):
+    scheduler = Scheduler(remote_config)
+    scheduler.worktrees.git = AsyncMock(return_value=ProcessResult(0, "abc first\ndef second\nghi third\n"))
+    return scheduler
+
+
+@pytest.fixture
+def bot(remote_config, scheduler, application):
+    return TelegramBot(remote_config, scheduler, application=application)
+
+
+def update(user_id=101, text="实现登录页面"):
+    value = Mock(spec=Update)
+    value.effective_user = SimpleNamespace(id=user_id) if user_id is not None else None
+    value.effective_message = SimpleNamespace(text=text, reply_text=AsyncMock())
+    return value
+
+
+async def settle():
+    for _ in range(20):
+        await asyncio.sleep(0)
+
+
+@pytest.mark.parametrize("handler", ["on_text", "status", "pause", "resume", "stop"])
+@pytest.mark.parametrize("user_id", [999, None])
+async def test_unknown_user_silently_ignored(bot, scheduler, remote_config, handler, user_id):
+    incoming = update(user_id)
+    scheduler.enqueue = AsyncMock()
+    scheduler.pause = AsyncMock()
+    scheduler.resume = AsyncMock()
+    scheduler.stop_current = AsyncMock()
+    await getattr(bot, handler)(incoming, Mock())
+    incoming.effective_message.reply_text.assert_not_awaited()
+    bot.application.bot.send_message.assert_not_awaited()
+    scheduler.worktrees.git.assert_not_awaited()
+    for operation in (scheduler.enqueue, scheduler.pause, scheduler.resume, scheduler.stop_current):
+        operation.assert_not_awaited()
+    assert not (remote_config.target_repo_path / "INBOX.md").exists()
+
+
+async def test_global_guard_covers_all_updates(bot):
+    with pytest.raises(ApplicationHandlerStop):
+        await bot.guard(update(999), Mock())
+    await bot.guard(update(101), Mock())
+    first = bot.application.add_handler.call_args_list[0]
+    assert isinstance(first.args[0], TypeHandler)
+    assert first.kwargs["group"] == -100
+    commands = [call.args[0] for call in bot.application.add_handler.call_args_list if isinstance(call.args[0], CommandHandler)]
+    assert {next(iter(handler.commands)) for handler in commands} == {"status", "pause", "resume", "stop"}
+
+
+async def test_text_appends_timestamped_inbox_and_reports_queue_count(bot, scheduler, remote_config):
+    path = remote_config.target_repo_path / "INBOX.md"
+    path.write_text("# 现有收件箱\n", encoding="utf-8")
+    scheduler.stop_current = AsyncMock()
+    first, second = update(text="第一项\n保留多行"), update(text="第二项")
+    await bot.on_text(first, Mock())
+    await bot.on_text(second, Mock())
+    content = path.read_text(encoding="utf-8")
+    assert content.startswith("# 现有收件箱\n")
+    assert "> 第一项\n> 保留多行" in content and "> 第二项" in content
+    assert "用户 101" in content
+    assert re.search(r"## \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}", content)
+    first.effective_message.reply_text.assert_awaited_once_with("已入队（当前排队数：1）", parse_mode=None)
+    second.effective_message.reply_text.assert_awaited_once_with("已入队（当前排队数：2）", parse_mode=None)
+    assert scheduler.pending_count == 2
+    assert [item.prompt for item in scheduler._queue] == ["第一项\n保留多行", "第二项"]
+    scheduler.stop_current.assert_not_awaited()
+
+
+async def test_concurrent_messages_do_not_overwrite_inbox(bot, remote_config, scheduler):
+    await asyncio.gather(*(bot.on_text(update(text=f"item-{i}"), Mock()) for i in range(12)))
+    content = (remote_config.target_repo_path / "INBOX.md").read_text()
+    assert sum(line.startswith("> item-") for line in content.splitlines()) == 12
+    assert scheduler.pending_count == 12
+
+
+@pytest.mark.parametrize("text", ["", "  ", None])
+async def test_non_text_or_empty_message_is_ignored(bot, scheduler, text):
+    incoming = update(text=text)
+    await bot.on_text(incoming, Mock())
+    assert scheduler.pending_count == 0
+    incoming.effective_message.reply_text.assert_not_awaited()
+
+
+@pytest.mark.parametrize("text", ["同意", "确认", "  确认  "])
+async def test_confirmation_releases_pending_callback_once(bot, scheduler, remote_config, text):
+    release = AsyncMock()
+    await bot.request_approval("执行方案", release)
+    await bot.on_text(update(999, text), Mock())
+    release.assert_not_awaited()
+    incoming = update(text=text)
+    await bot.on_text(incoming, Mock())
+    release.assert_awaited_once()
+    incoming.effective_message.reply_text.assert_awaited_once_with("方案已确认，已放行。", parse_mode=None)
+    again = update(text=text)
+    await bot.on_text(again, Mock())
+    assert "没有等待确认" in again.effective_message.reply_text.call_args.args[0]
+    assert scheduler.pending_count == 0
+    assert not (remote_config.target_repo_path / "INBOX.md").exists()
+
+
+async def test_waiting_approval_is_cleared_on_cancel(bot):
+    waiter = asyncio.create_task(bot.wait_for_approval("plan"))
+    await settle()
+    assert bot._pending_approval is not None
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    assert bot._pending_approval is None
+
+
+async def test_duplicate_pending_plan_rejected(bot):
+    await bot.request_approval("one", AsyncMock())
+    with pytest.raises(RuntimeError, match="已有"):
+        await bot.request_approval("two", AsyncMock())
+
+
+async def test_status_reports_tasks_concurrency_and_three_commits(bot, remote_config, scheduler):
+    (remote_config.target_repo_path / "TASKS.md").write_text("TASK-1: 进行中", encoding="utf-8")
+    scheduler.channels["astra-b"].active = 1
+    await scheduler.enqueue(QueuedTask("queued", "pending", 101))
+    incoming = update(text="/status")
+    await bot.status(incoming, Mock())
+    text = incoming.effective_message.reply_text.call_args.args[0]
+    assert "TASK-1: 进行中" in text
+    assert "astra-b: 1/2" in text
+    assert "排队：1" in text
+    assert "abc first" in text and "ghi third" in text
+    scheduler.worktrees.git.assert_awaited_once_with(remote_config.target_repo_path, "log", "-3", "--oneline", check=False)
+
+
+async def test_status_handles_missing_tasks_and_git_failure(bot, scheduler):
+    scheduler.worktrees.git.return_value = ProcessResult(128, stderr="not a repo")
+    incoming = update(text="/status")
+    await bot.status(incoming, Mock())
+    text = incoming.effective_message.reply_text.call_args.args[0]
+    assert "尚未创建" in text and "无法读取 Git" in text
+
+
+@pytest.mark.parametrize("stopped", [True, False])
+async def test_stop_calls_scheduler_before_ack(bot, scheduler, stopped):
+    scheduler.stop_current = AsyncMock(return_value=stopped)
+    incoming = update(text="/stop")
+    ordered = Mock()
+    ordered.attach_mock(scheduler.stop_current, "stop")
+    ordered.attach_mock(incoming.effective_message.reply_text, "reply")
+    await bot.stop(incoming, Mock())
+    assert [call[0] for call in ordered.mock_calls] == ["stop", "reply"]
+    assert "已暂停" in incoming.effective_message.reply_text.call_args.args[0]
+
+
+async def test_pause_and_resume_affect_scheduler(bot, scheduler):
+    await bot.pause(update(text="/pause"), Mock())
+    assert scheduler.paused
+    await bot.resume(update(text="/resume"), Mock())
+    assert not scheduler.paused
+
+
+@pytest.mark.parametrize("kind", list(MilestoneKind))
+async def test_milestones_are_structured_and_sent_only_to_whitelist(bot, remote_config, kind):
+    await bot.send_milestone(Milestone(kind, "报告内容", task_id="task-1"))
+    calls = bot.application.bot.send_message.call_args_list
+    assert [call.kwargs["chat_id"] for call in calls] == [101, 202]
+    for call in calls:
+        assert f"【{kind.value}】" in call.kwargs["text"]
+        assert "任务：task-1" in call.kwargs["text"]
+        if kind == MilestoneKind.DELIVERY:
+            assert str(remote_config.preview_url) in call.kwargs["text"]
+
+
+async def test_alert_callback_and_secret_redaction(bot, remote_config):
+    alert = Alert("failed", 3, remote_config.astra_a_key.get_secret_value(), Path("/evidence"))
+    await bot.send_milestone(alert)
+    text = bot.application.bot.send_message.call_args.kwargs["text"]
+    assert "3 轮熔断告警" in text and "[REDACTED]" in text
+    assert remote_config.astra_a_key.get_secret_value() not in text
+
+
+async def test_notification_failure_does_not_skip_other_users(bot):
+    bot.application.bot.send_message.side_effect = [RuntimeError("failure"), None]
+    with pytest.raises(RuntimeError, match="101"):
+        await bot.send_milestone("report")
+    assert bot.application.bot.send_message.await_count == 2
+
+
+def test_unicode_message_chunking_and_preview_fallback(remote_config):
+    text = "😀" * 5000
+    chunks = list(message_chunks(text))
+    assert "".join(chunks) == text
+    assert all(len(chunk.encode("utf-16-le")) // 2 <= 4000 for chunk in chunks)
+    config = remote_config.model_copy(update={"preview_url": None})
+    assert "未配置" in format_milestone(Milestone(MilestoneKind.DELIVERY, "done"), config)
+
+
+async def test_serve_pause_does_not_interrupt_current_and_resume_pulls_next(scheduler):
+    started, release = asyncio.Event(), asyncio.Event()
+    handled = []
+
+    async def handler(request):
+        handled.append(request.task_id)
+        if request.task_id == "one":
+            started.set()
+            await release.wait()
+
+    await scheduler.enqueue(QueuedTask("one", "first", 101))
+    worker = asyncio.create_task(scheduler.serve(handler))
+    await asyncio.wait_for(started.wait(), 1)
+    await scheduler.pause()
+    await scheduler.enqueue(QueuedTask("two", "second", 101))
+    release.set()
+    await settle()
+    assert handled == ["one"] and scheduler.pending_count == 1
+    await scheduler.resume()
+    await settle()
+    assert handled == ["one", "two"]
+    worker.cancel()
+    await asyncio.gather(worker, return_exceptions=True)
+
+
+async def test_stop_current_keeps_consumer_alive_and_queue_paused(scheduler):
+    started = asyncio.Event()
+    handler = AsyncMock()
+
+    async def operation(request):
+        if request.task_id == "one":
+            started.set()
+            await asyncio.Event().wait()
+        await handler(request)
+
+    await scheduler.enqueue(QueuedTask("one", "first", 101))
+    await scheduler.enqueue(QueuedTask("two", "second", 101))
+    worker = asyncio.create_task(scheduler.serve(operation))
+    await started.wait()
+    assert await scheduler.stop_current()
+    await settle()
+    assert not worker.done() and scheduler.paused and scheduler.pending_count == 1
+    handler.assert_not_awaited()
+    await scheduler.resume()
+    await settle()
+    handler.assert_awaited_once()
+    assert handler.call_args.args[0].task_id == "two"
+    worker.cancel()
+    await asyncio.gather(worker, return_exceptions=True)
+
+
+async def test_queue_failure_notifies_and_does_not_kill_worker(scheduler):
+    errors = AsyncMock()
+    handled = AsyncMock(side_effect=[RuntimeError("failed"), None])
+    await scheduler.enqueue(QueuedTask("one", "first", 101))
+    await scheduler.enqueue(QueuedTask("two", "second", 101))
+    worker = asyncio.create_task(scheduler.serve(handled, on_error=errors))
+    await settle()
+    assert handled.await_count == 2 and not worker.done()
+    errors.assert_awaited_once()
+    worker.cancel()
+    await asyncio.gather(worker, return_exceptions=True)
+
+
+async def test_request_pipeline_waits_for_approval_before_worktree(bot, scheduler, remote_config):
+    approval = asyncio.Event()
+    async def approve(text):
+        await approval.wait()
+    bot.wait_for_approval = AsyncMock(side_effect=approve)
+    wt = Worktree("task", remote_config.worktree_base_path / "task", "ai/task", "base")
+    scheduler.worktrees.create = AsyncMock(return_value=wt)
+    scheduler.run_task = AsyncMock(return_value=TaskResult("task", wt, "commit", ProcessResult(0)))
+    bot.send_milestone = AsyncMock()
+    job = asyncio.create_task(process_request(QueuedTask("task", "需求", 101), scheduler, bot, ["pytest"]))
+    await settle()
+    scheduler.worktrees.create.assert_not_awaited()
+    approval.set()
+    await job
+    scheduler.run_task.assert_awaited_once_with(wt, "需求", ["pytest"])
+    milestone = bot.send_milestone.call_args.args[0]
+    assert milestone.kind == MilestoneKind.DELIVERY
+    assert "commit" in milestone.text
+
+
+@pytest.mark.parametrize("signal_value", [signal.SIGINT, signal.SIGTERM])
+async def test_main_one_loop_signal_shutdown_and_alert_injection(remote_config, scheduler, bot, application, monkeypatch, signal_value):
+    loop = asyncio.get_running_loop()
+    callbacks = {}
+    monkeypatch.setattr(loop, "add_signal_handler", lambda sig, callback: callbacks.setdefault(sig, callback))
+    remove = Mock()
+    monkeypatch.setattr(loop, "remove_signal_handler", remove)
+    order = []
+    for name in ("initialize", "start", "stop", "shutdown"):
+        async def action(label=name):
+            order.append(label)
+        getattr(application, name).side_effect = action
+
+    async def polling(**kwargs):
+        order.append("polling")
+        loop.call_soon(callbacks[signal_value])
+
+    application.updater.start_polling.side_effect = polling
+    async def stop_polling():
+        order.append("stop_polling")
+    application.updater.stop.side_effect = stop_polling
+    await asyncio.wait_for(run(remote_config, scheduler=scheduler, bot=bot), 1)
+    assert scheduler.alert_callback == bot.send_milestone
+    assert order == ["initialize", "start", "polling", "stop_polling", "stop", "shutdown"]
+    assert not scheduler._serving and scheduler.paused
+    assert remove.call_count == 2
+
+
+async def test_main_cleans_up_after_polling_failure(remote_config, scheduler, bot, application, monkeypatch):
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(loop, "add_signal_handler", Mock())
+    monkeypatch.setattr(loop, "remove_signal_handler", Mock())
+    application.updater.start_polling.side_effect = RuntimeError("startup failed")
+    with pytest.raises(RuntimeError, match="startup failed"):
+        await run(remote_config, scheduler=scheduler, bot=bot)
+    application.stop.assert_awaited_once()
+    application.shutdown.assert_awaited_once()
+    assert not scheduler._serving
+
+
+async def test_unknown_user_error_handler_is_also_silent(bot, caplog):
+    incoming = update(999)
+    await bot.on_error(incoming, SimpleNamespace(error=RuntimeError("private")))
+    incoming.effective_message.reply_text.assert_not_awaited()
+    assert not caplog.records
+
+
+async def test_confirm_while_task_runs_does_not_create_queue_item(bot, scheduler):
+    incoming = update(text="确认")
+    await bot.on_text(incoming, Mock())
+    assert scheduler.pending_count == 0
+    assert "没有等待确认" in incoming.effective_message.reply_text.call_args.args[0]
+
+
+async def test_inbox_failure_does_not_enqueue_or_ack(bot, scheduler, monkeypatch):
+    monkeypatch.setattr(bot, "_append_inbox", Mock(side_effect=OSError("disk full")))
+    incoming = update()
+    with pytest.raises(OSError):
+        await bot.on_text(incoming, Mock())
+    assert scheduler.pending_count == 0
+    incoming.effective_message.reply_text.assert_not_awaited()
+
+
+async def test_signal_shutdown_cancels_waiting_plan(remote_config, scheduler, bot, application, monkeypatch):
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(loop, "add_signal_handler", Mock())
+    monkeypatch.setattr(loop, "remove_signal_handler", Mock())
+    shutdown = asyncio.Event()
+    scheduler.worktrees.create = AsyncMock()
+    await scheduler.enqueue(QueuedTask("waiting", "requirements", 101))
+    job = asyncio.create_task(run(remote_config, scheduler=scheduler, bot=bot, stop_event=shutdown))
+    for _ in range(50):
+        if bot._pending_approval is not None:
+            break
+        await asyncio.sleep(0)
+    assert bot._pending_approval is not None
+    shutdown.set()
+    await asyncio.wait_for(job, 1)
+    assert bot._pending_approval is None
+    assert not scheduler._serving and not scheduler._jobs
+    scheduler.worktrees.create.assert_not_awaited()
+    application.shutdown.assert_awaited_once()
+
+
+async def test_confirmation_unblocks_queue_pipeline(bot, scheduler, remote_config):
+    wt = Worktree("approved", remote_config.worktree_base_path / "approved", "ai/approved", "base")
+    scheduler.worktrees.create = AsyncMock(return_value=wt)
+    scheduler.run_task = AsyncMock(return_value=TaskResult("approved", wt, "abc", ProcessResult(0)))
+    job = asyncio.create_task(process_request(QueuedTask("approved", "需求", 101), scheduler, bot, ["pytest"]))
+    await settle()
+    scheduler.run_task.assert_not_awaited()
+    await bot.on_text(update(text="同意"), Mock())
+    await asyncio.wait_for(job, 1)
+    scheduler.run_task.assert_awaited_once()
+    assert bot._pending_approval is None
+    assert "单任务交付" in bot.application.bot.send_message.call_args.kwargs["text"]

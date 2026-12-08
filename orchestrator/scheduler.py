@@ -6,9 +6,11 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 import json
+import logging
 import os
 from pathlib import Path
 import random
@@ -287,6 +289,13 @@ class RaceCandidate:
 
 
 @dataclass(frozen=True)
+class QueuedTask:
+    task_id: str
+    prompt: str
+    user_id: int
+
+
+@dataclass(frozen=True)
 class Alert:
     task_id: str
     failures: int
@@ -326,6 +335,99 @@ class Scheduler:
         self._jobs: dict[str, dict[asyncio.Task, int]] = {}
         self._running: set[str] = set()
         self._race_children: dict[str, tuple[str, str]] = {}
+        self._queue: deque[QueuedTask] = deque()
+        self._queue_condition = asyncio.Condition()
+        self._paused = False
+        self._serving = False
+        self._current_request: QueuedTask | None = None
+        self._current_job: asyncio.Task | None = None
+
+    @property
+    def pending_count(self) -> int:
+        return len(self._queue)
+
+    @property
+    def paused(self) -> bool:
+        return self._paused
+
+    @property
+    def current_task_id(self) -> str | None:
+        return self._current_request.task_id if self._current_request else None
+
+    async def enqueue(self, request: QueuedTask) -> int:
+        if not TASK_ID.fullmatch(request.task_id) or not request.prompt.strip():
+            raise ValueError("任务标识或内容无效")
+        async with self._queue_condition:
+            if request.task_id == self.current_task_id or any(
+                item.task_id == request.task_id for item in self._queue
+            ):
+                raise ValueError("任务已入队")
+            self._queue.append(request)
+            self._queue_condition.notify_all()
+            return self.pending_count
+
+    async def pause(self) -> None:
+        async with self._queue_condition:
+            self._paused = True
+
+    async def resume(self) -> None:
+        async with self._queue_condition:
+            self._paused = False
+            self._queue_condition.notify_all()
+
+    async def stop_current(self) -> bool:
+        """停止队列当前任务及独立执行中的任务，保持暂停，保留未执行队列。"""
+        await self.pause()
+        stopped = bool(self._current_job or self._jobs)
+        job = self._current_job
+        if job is not None and job is not asyncio.current_task() and not job.done():
+            job.cancel()
+            await asyncio.gather(job, return_exceptions=True)
+        # 先处理赛马父任务，避免重复取消子任务的进程回收。
+        for task_id in (*tuple(self._race_children), *tuple(self._jobs)):
+            if task_id in self._jobs:
+                await self.stop(task_id)
+        return stopped
+
+    async def serve(
+        self, handler: Callable[[QueuedTask], Awaitable[None]], *,
+        on_error: Callable[[QueuedTask, Exception], Awaitable[None]] | None = None,
+    ) -> None:
+        """单消费者：只在任务边界检查暂停，取消当前任务不会杀死消费者。"""
+        if self._serving:
+            raise RuntimeError("任务队列已经有消费者")
+        self._serving = True
+        try:
+            while True:
+                async with self._queue_condition:
+                    await self._queue_condition.wait_for(lambda: bool(self._queue) and not self._paused)
+                    request = self._queue.popleft()
+                    self._current_request = request
+                    self._current_job = asyncio.create_task(handler(request))
+                job = self._current_job
+                try:
+                    # wait 不把子任务的取消当成消费者自身的取消。
+                    await asyncio.wait({job})
+                    if not job.cancelled():
+                        job.result()
+                except asyncio.CancelledError:
+                    if not job.done():
+                        job.cancel()
+                    await asyncio.gather(job, return_exceptions=True)
+                    raise
+                except Exception as exc:
+                    if on_error is not None:
+                        try:
+                            await on_error(request, exc)
+                        except Exception:
+                            logging.getLogger(__name__).error("任务 %s 的错误通知失败", request.task_id)
+                    else:
+                        logging.getLogger(__name__).error("任务 %s 失败：%s", request.task_id, type(exc).__name__)
+                finally:
+                    self._current_request = None
+                    self._current_job = None
+        finally:
+            self._serving = False
 
     @asynccontextmanager
     async def _track(self, task_id: str):

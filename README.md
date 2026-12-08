@@ -1,6 +1,6 @@
 # ai-dev-factory
 
-全 AI 自动化开发项目，要求 Python 3.10+。当前已完成第二阶段：工程骨架、配置校验、LiteLLM 网关配置、核心异步调度器及协作文档模板。Telegram 机器人和常驻服务入口尚未实现。
+全 AI 自动化开发项目，要求 Python 3.10+。当前已完成第三阶段：配置、LiteLLM 网关配置、核心异步调度器、Telegram 远程交互、服务主入口及独立午间终审脚本。
 
 ## 本地准备
 
@@ -54,7 +54,7 @@ LiteLLM Proxy 由独立部署环境提供，不在本阶段应用依赖内。部
 
 ## 异步调度器（第二阶段）
 
-`orchestrator/scheduler.py` 提供库接口，由后续机器人或服务入口调用，不在导入时运行任务。
+`orchestrator/scheduler.py` 提供库接口，由 Telegram 服务入口或其他调用方使用，不在导入时运行任务。
 
 ```python
 import asyncio
@@ -62,7 +62,7 @@ from orchestrator.config import Settings
 from orchestrator.scheduler import Alert, Scheduler
 
 async def on_alert(alert: Alert):
-    # 后续可接入 Telegram 告警；不要在回调中重新启动已熔断任务。
+    # 自定义告警示例；主入口已经注入 Telegram 推送。
     print(alert.task_id, alert.summary, alert.evidence_path)
 
 async def main():
@@ -98,7 +98,7 @@ asyncio.run(main())
 
 `run_cli(task_id, channel, prompt, cwd)` 注入该渠道的 `OPENAI_API_KEY` 和网关 `OPENAI_BASE_URL`，并显式指定 CLI provider、路由模型及无交互审批策略。实现阶段使用 `workspace-write`，默认红队使用 `read-only`，密钥不会放入命令行参数。
 
-`await scheduler.stop(task_id)` 取消该任务的排队、退避、CLI、测试及赛马子任务。子进程先收到 TERM，默认 3 秒未退出则 KILL；POSIX 环境会处理整个进程组。停止保留工作区，不触发测试失败计数或破坏现场。应用需要自行把 `/stop` 或 OS 信号映射到这个方法。
+`await scheduler.stop(task_id)` 取消该任务的排队、退避、CLI、测试及赛马子任务。子进程先收到 TERM，默认 3 秒未退出则 KILL；POSIX 环境会处理整个进程组。停止保留工作区，不触发测试失败计数或破坏现场。Telegram 入口使用 `stop_current()` 停止当前任务并暂停取新任务；SIGINT/SIGTERM 由主入口处理。
 
 ### 测试闭环、红队与熔断
 
@@ -119,3 +119,60 @@ asyncio.run(main())
 ### 验证范围
 
 测试使用虚拟时钟、`unittest.mock`、真实临时 Git 仓库和本地 Python 子进程，覆盖限流、退避、动态降档/恢复、本地测试锁、停止、熔断、红队门禁与赛马合并。测试不调用真实模型服务，也不替代部署时的 CLI—LiteLLM—上游连通性验证。
+
+
+## Telegram 服务（第三阶段）
+
+先填写 `.env`，准备好目标仓库的 `dev` 分支、Git 提交身份和项目测试环境，然后从本项目根目录运行：
+
+```bash
+.venv/bin/python -m orchestrator.main \
+  --test-command /absolute/path/to/target/.venv/bin/python -m pytest
+```
+
+`--test-command` 后的全部参数作为目标项目测试命令，必须放在最后。省略时使用运行服务的 Python 解释器执行 `-m pytest`。服务在同一 asyncio 事件循环内运行 Telegram polling 和调度队列；SIGINT/SIGTERM 会停止 polling、结束当前任务并回收进程，最后关闭 Telegram 客户端。不会再启动一个嵌套的事件循环。
+
+所有 Update 先经过白名单过滤，各指令入口也会重复校验 `effective_user.id`。无用户身份或不在 `ALLOWED_USER_IDS` 的更新不产生响应或文件修改。白名单用户需要先在 Telegram 中主动联系机器人，机器人才能向其私聊推送。
+
+| 输入 | 行为 |
+| --- | --- |
+| 普通文本 | 带本地时区时间戳、任务 ID 和用户 ID 追加到目标仓库 `INBOX.md`，再入队；返回等待队列长度，不计当前任务 |
+| `同意` / `确认` | 放行当前等待确认的方案；确认只消费一次，重复确认不会创建新任务 |
+| `/status` | 返回 `TASKS.md`、队列和暂停状态、各渠道活跃数/当前上限、最近三条提交 |
+| `/pause` | 暂停取新任务，当前任务继续运行 |
+| `/resume` | 恢复消费等待队列 |
+| `/stop` | 停止当前任务的 CLI/测试/等待确认，回收子进程并保持暂停；保留后续队列及工作现场 |
+
+默认消费者按 FIFO 逐项处理：推送执行方案 → 等待任一白名单用户确认 → 从 `dev` 创建独立 worktree → `astra-b` 实现及测试 → 提交后由 `sol` 红队审查 → 推送交付分支、提交和 `PREVIEW_URL`。待确认期间仍可收新消息和执行控制指令。不同实现策略可以通过 `Scheduler.serve(handler)` 注入；只允许一个消费者。
+
+普通任务交付保留独立分支，当前入口不会自动把它合入 `dev`；需要调用上一阶段的合并接口或经过项目整合流程。机器人写入的 `INBOX.md` 是用户输入记录，不会被自动提交；工作区有未提交文件时应先妥善处理，避免违反调度器的合并门禁。午间终审仅处理已经位于 `dev` 上的提交。
+
+队列、待确认回调和失败计数目前保存在进程内存中。`INBOX.md` 追加记录会保留，但服务重启不会自动重放历史消息，以免重复执行已交付需求；需要恢复的需求应重新入队。`[RACE]` 的双路框架仍由 `run_race(..., select=...)` 显式调用，当前默认消费者不解析该前缀。
+
+`TelegramBot.send_milestone(text)` 可直接接收文本，也可接收 `Milestone` 或调度器的 `Alert`。结构化类型为方案待确认、单任务交付、三轮熔断告警和午间终审报告；消息按 Telegram 长度限制分片并发送到去重后的白名单用户，单个用户发送失败不会跳过其他用户。主入口直接把该方法注入 `scheduler.alert_callback`。
+
+## 每日午间终审
+
+可手动启动独立进程验证配置：
+
+```bash
+.venv/bin/python -m orchestrator.daily_review
+```
+
+配置 crontab 示例（由部署者添加，项目不会自行修改系统 crontab）：
+
+```cron
+# 使用支持 CRON_TZ 的 cron；否则将系统时区设为预期时区。
+CRON_TZ=America/New_York
+30 12 * * * cd /srv/ai-dev-factory && /srv/ai-dev-factory/.venv/bin/python -m orchestrator.daily_review >> /srv/ai-dev-factory/daily_review.log 2>&1
+```
+
+脚本读取本地仓库的 `main` / `dev` 快照，不执行远端 fetch 或 push。过去 24 小时内有尚未合入 `main` 的 `dev` 提交时，通过 LiteLLM `/chat/completions` 调用 `astra-a`，对照已提交的 `main:SPEC.md` 和 `dev:SPEC.md` 审查完整的 `main..dev` Diff。24 小时窗口用于判断是否有新活动，审查完整待合并差异是为了覆盖更早的未合入变更；不会静默截断大 Diff。
+
+仅接受明确的 JSON 布尔 `approved=true` 和非空摘要。打回、模型调用失败、无效输出、缺失 SPEC、过大输入或分支分叉时不合并。通过后重新核对两条分支 SHA，要求主分支工作区干净，并将获批的 `dev` SHA 以 `--ff-only` 合入 `main`；无法快进时需先人工整合并重新验证。
+
+若 `main` 已在某个 worktree 检出，则在该干净 worktree 中合并；否则创建临时 `main` worktree，完成后安全移除。不会切换正在开发的 `dev` 工作区，不使用强制清理。审查通过/打回、无新提交以及运行异常都会通过 Telegram Bot API 推送给白名单用户。通知失败会返回非零退出状态，并保留“合并是否已完成”的信息；不会因通知失败回滚已经完成的合并。
+
+终审与常驻服务是独立进程，本地信号量不跨进程共享，网关仍需保持 `astra-a` 的并发上限。终审是模型架构与安全审查，不执行项目测试，`dev` 上的变更仍须先通过项目测试和红队门禁。
+
+新增测试位于 `tests/test_bot.py` 和 `tests/test_daily_review.py`，所有 Telegram、LiteLLM、Git 和 CLI 外部调用都使用 Mock；仅在临时目录验证文档追加。全量测试仍包含上一阶段真实临时 Git 仓库和本地子进程测试。
