@@ -119,8 +119,10 @@ async def test_approved_review_merges_pinned_dev_and_notifies_whitelist(setup_re
     assert all("headers" not in call.kwargs for call in notifications(client))
     request = model_calls(client)[0]
     assert request.args[0] == "http://127.0.0.1:4000/v1/chat/completions"
-    assert request.kwargs["headers"]["Authorization"] == f"Bearer {remote_config.astra_a_key.get_secret_value()}"
+    assert request.kwargs["headers"]["Authorization"] == f"Bearer {remote_config.litellm_api_key.get_secret_value()}"
     assert request.kwargs["json"]["model"] == "astra-a"
+    for secret in (remote_config.astra_a_key, remote_config.astra_b_key, remote_config.sol_key):
+        assert secret.get_secret_value() not in json.dumps(request.kwargs)
     payload = json.loads(request.kwargs["json"]["messages"][1]["content"])
     assert payload["full_diff"] == state.diff and "older backlog" in payload["full_diff"]
     assert payload["dev_spec"] == state.spec

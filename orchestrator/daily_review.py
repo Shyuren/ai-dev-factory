@@ -74,7 +74,7 @@ class DailyReviewer:
         async def request():
             response = await self.client.post(
                 str(self.config.litellm_base_url).rstrip("/") + "/chat/completions",
-                headers={"Authorization": f"Bearer {self.config.astra_a_key.get_secret_value()}"},
+                headers={"Authorization": f"Bearer {self.config.litellm_api_key.get_secret_value()}"},
                 json={
                     "model": "astra-a",
                     "messages": [

@@ -29,3 +29,6 @@ router_settings:
   fallbacks: []
   context_window_fallbacks: []
   content_policy_fallbacks: []
+
+general_settings:
+  master_key: os.environ/LITELLM_API_KEY

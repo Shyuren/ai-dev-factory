@@ -73,7 +73,7 @@ def message_chunks(text: str):
 
 
 def redact_secrets(text: str, config: Settings) -> str:
-    for secret in (config.telegram_bot_token, config.astra_a_key, config.astra_b_key, config.sol_key):
+    for secret in (config.telegram_bot_token, config.astra_a_key, config.astra_b_key, config.sol_key, config.litellm_api_key):
         text = text.replace(secret.get_secret_value(), "[REDACTED]")
     return text
 

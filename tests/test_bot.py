@@ -209,12 +209,14 @@ async def test_milestones_are_structured_and_sent_only_to_whitelist(bot, remote_
             assert str(remote_config.preview_url) in call.kwargs["text"]
 
 
-async def test_alert_callback_and_secret_redaction(bot, remote_config):
-    alert = Alert("failed", 3, remote_config.astra_a_key.get_secret_value(), Path("/evidence"))
+@pytest.mark.parametrize("secret_field", ["astra_a_key", "litellm_api_key"])
+async def test_alert_callback_and_secret_redaction(bot, remote_config, secret_field):
+    secret = getattr(remote_config, secret_field).get_secret_value()
+    alert = Alert("failed", 3, secret, Path("/evidence"))
     await bot.send_milestone(alert)
     text = bot.application.bot.send_message.call_args.kwargs["text"]
     assert "3 轮熔断告警" in text and "[REDACTED]" in text
-    assert remote_config.astra_a_key.get_secret_value() not in text
+    assert secret not in text
 
 
 async def test_notification_failure_does_not_skip_other_users(bot):

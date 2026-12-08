@@ -16,7 +16,7 @@ from orchestrator.config import Settings
 from orchestrator.scheduler import (
     CircuitOpen, CommandError, ProcessResult, ProcessRunner, RateLimitError,
     RateLimitExhausted, ReviewRejected, ReviewResult, Scheduler, Worktree,
-    WorktreeManager,
+    WorktreeManager, TaskResult,
 )
 
 
@@ -66,7 +66,7 @@ def config(repo, tmp_path, monkeypatch):
     return Settings(
         _env_file=None, telegram_bot_token="telegram-secret", astra_a_key="a-secret",
         astra_b_key="b-secret", sol_key="sol-secret", target_repo_path=repo,
-        worktree_base_path=tmp_path / "worktrees",
+        worktree_base_path=tmp_path / "worktrees", litellm_api_key="sk-test-scheduler-proxy",
     )
 
 
@@ -344,10 +344,19 @@ async def test_worktree_missing_dev_is_explicit_error(repo, tmp_path):
     assert not (tmp_path / "worktrees" / "task").exists()
 
 
-@pytest.mark.parametrize("channel, key", [("astra-a", "a-secret"), ("astra-b", "b-secret"), ("sol", "sol-secret")])
-async def test_cli_explicit_gateway_route_and_env(scheduler, monkeypatch, channel, key):
+@pytest.mark.parametrize("channel", ["astra-a", "astra-b", "sol"])
+@pytest.mark.parametrize("wire_api", ["chat", "responses"])
+async def test_cli_explicit_gateway_route_and_env(scheduler, monkeypatch, channel, wire_api):
+    scheduler.config.codex_wire_api = wire_api
+    key = scheduler.config.litellm_api_key.get_secret_value()
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "do-not-leak")
-    monkeypatch.setenv("ASTRA_A_KEY", "do-not-leak")
+    for name in ("ASTRA_A_KEY", "ASTRA_B_KEY", "SOL_KEY"):
+        value = getattr(scheduler.config, name.lower()).get_secret_value()
+        monkeypatch.setenv(name, value)
+        monkeypatch.setenv(name.lower(), value)
+    monkeypatch.setenv("OPENAI_API_KEY", "old-upstream-key")
+    monkeypatch.setenv("LITELLM_API_KEY", "stale-proxy-key")
+    monkeypatch.setenv("SAFE_MARKER", "keep-this")
     scheduler.runner.run = AsyncMock(return_value=ProcessResult(0))
     await scheduler.run_cli("task", channel, "prompt", scheduler.config.target_repo_path)
     args, kwargs = scheduler.runner.run.call_args
@@ -355,11 +364,18 @@ async def test_cli_explicit_gateway_route_and_env(scheduler, monkeypatch, channe
     assert command[:2] == ("codex", "exec")
     assert command[command.index("--model") + 1] == channel
     assert 'model_provider="factory"' in command
+    assert f'model_providers.factory.wire_api="{wire_api}"' in command
     assert command[-2:] == ("--", "prompt")
     assert kwargs["env"]["OPENAI_API_KEY"] == key
     assert kwargs["env"]["OPENAI_BASE_URL"] == str(scheduler.config.litellm_base_url)
     assert "TELEGRAM_BOT_TOKEN" not in kwargs["env"]
-    assert "ASTRA_A_KEY" not in kwargs["env"]
+    assert kwargs["env"]["SAFE_MARKER"] == "keep-this"
+    assert "LITELLM_API_KEY" not in kwargs["env"]
+    for name in ("ASTRA_A_KEY", "ASTRA_B_KEY", "SOL_KEY"):
+        assert name not in kwargs["env"] and name.lower() not in kwargs["env"]
+        value = getattr(scheduler.config, name.lower()).get_secret_value()
+        assert value not in "\n".join(kwargs["env"].values())
+    assert "old-upstream-key" not in kwargs["env"].values()
     assert key not in " ".join(command)
 
 
@@ -413,7 +429,7 @@ async def test_success_resets_failures_commits_then_runs_sol_hook(scheduler):
         assert result.commit != wt.base_commit
         assert git(wt.path, "rev-parse", "HEAD") == result.commit
         assert scheduler.channels["sol"].active == 1
-        assert scheduler.test_lock.locked()
+        assert not scheduler.test_lock.locked()
         return ReviewResult(True, "independent review passed")
 
     scheduler._cli = AsyncMock(side_effect=implement)
@@ -466,7 +482,8 @@ async def test_dirty_worktree_and_sol_core_task_rejected(scheduler):
     assert (wt.path / "app.py").read_text() == "user work"
 
 
-async def test_race_compares_tested_diffs_and_merges_selected_candidate(scheduler):
+@pytest.mark.parametrize("explicit_channels", [None, ("astra-a", "astra-b")])
+async def test_race_compares_tested_diffs_and_merges_selected_candidate(scheduler, explicit_channels):
     both_started = asyncio.Event()
     started = set()
 
@@ -488,7 +505,12 @@ async def test_race_compares_tested_diffs_and_merges_selected_candidate(schedule
         return candidates[1].result.task_id
 
     scheduler._cli = AsyncMock(side_effect=implement)
-    result = await scheduler.run_race("race", "implement", [sys.executable, "-c", "from app import VALUE; assert VALUE >= 2"], select)
+    options = {} if explicit_channels is None else {"channels": explicit_channels}
+    result = await scheduler.run_race("race", "implement", [sys.executable, "-c", "from app import VALUE; assert VALUE >= 2"], select, **options)
+    routes = {call.args[0]: call.args[1] for call in scheduler._cli.call_args_list}
+    assert (routes["race-r1"], routes["race-r2"]) == (explicit_channels or ("astra-b", "astra-b"))
+    if explicit_channels is None:
+        assert scheduler.channels["astra-a"].last_dispatch is None
     assert result.task_id == "race-r2"
     repo = scheduler.config.target_repo_path
     assert git(repo, "rev-parse", "dev") == result.commit
@@ -629,7 +651,8 @@ async def test_stop_race_cancels_both_running_candidates(scheduler):
 
 async def test_stop_queued_local_test_does_not_launch_process(scheduler):
     scheduler.runner.run = AsyncMock(return_value=ProcessResult(0))
-    await scheduler.test_lock.acquire()
+    for _ in range(scheduler.config.local_test_concurrency):
+        await scheduler.test_lock.acquire()
     try:
         job = asyncio.create_task(scheduler.run_tests("queued-test", scheduler.config.target_repo_path, ["pytest"]))
         await settle()
@@ -637,7 +660,8 @@ async def test_stop_queued_local_test_does_not_launch_process(scheduler):
         assert job.cancelled()
         scheduler.runner.run.assert_not_awaited()
     finally:
-        scheduler.test_lock.release()
+        for _ in range(scheduler.config.local_test_concurrency):
+            scheduler.test_lock.release()
 
 
 async def test_downshift_applies_to_request_already_waiting_for_pacing(config, clock):
@@ -776,3 +800,73 @@ async def test_red_team_modification_cannot_be_delivered(scheduler):
     with pytest.raises(RuntimeError, match="红队审查改变"):
         await scheduler.run_task(wt, "implement", [sys.executable, "-c", "pass"])
     assert (wt.path / "app.py").read_text() == "untested change"
+
+
+@pytest.mark.parametrize("mode", ["remote_wait", "rate_limit_backoff"])
+async def test_review_does_not_block_local_tests(config, clock, mode):
+    # 单测试名额可捕获红队错误持锁，避免默认双并发掩盖回归。
+    config = config.model_copy(update={"local_test_concurrency": 1})
+    blocked, release = asyncio.Event(), asyncio.Event()
+    attempts = 0
+
+    async def sleep(delay):
+        blocked.set()
+        await release.wait()
+        await clock.sleep(delay)
+
+    scheduler = Scheduler(config, clock=clock, sleep=sleep, jitter=lambda low, high: 0)
+
+    async def cli(task_id, channel, prompt, cwd, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        assert channel == "sol"
+        if mode == "rate_limit_backoff" and attempts == 1:
+            return ProcessResult(1, stderr="RateLimitError: 429")
+        if mode == "remote_wait":
+            blocked.set()
+            await release.wait()
+        extra = kwargs["extra"]
+        Path(extra[extra.index("--output-last-message") + 1]).write_text(
+            json.dumps({"approved": True, "summary": "review passed"})
+        )
+        return ProcessResult(0)
+
+    scheduler._cli = AsyncMock(side_effect=cli)
+    scheduler.runner.run = AsyncMock(return_value=ProcessResult(0, "tests passed"))
+    wt = Worktree("review-task", config.target_repo_path, "ai/review-task", "base")
+    task = asyncio.create_task(scheduler._review(TaskResult(wt.task_id, wt, "commit", ProcessResult(0))))
+    try:
+        await asyncio.wait_for(blocked.wait(), 1)
+        assert not task.done()
+        assert not scheduler.test_lock.locked()
+        tests = await asyncio.wait_for(
+            scheduler.run_tests("another-branch", config.target_repo_path, ["pytest"]), 1
+        )
+        assert tests.stdout == "tests passed"
+        scheduler.runner.run.assert_awaited_once()
+        assert not task.done()  # 远程等待/退避尚未结束，本地测试已经完成。
+        release.set()
+        assert (await asyncio.wait_for(task, 1)).approved
+        assert attempts == (2 if mode == "rate_limit_backoff" else 1)
+        if mode == "rate_limit_backoff":
+            assert clock.delays == [10]
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_review_runs_even_when_all_local_test_slots_are_occupied(scheduler):
+    wt = Worktree("review", scheduler.config.target_repo_path, "ai/review", "base")
+    for _ in range(scheduler.config.local_test_concurrency):
+        await scheduler.test_lock.acquire()
+    try:
+        assert scheduler.test_lock.locked()
+        result = await asyncio.wait_for(
+            scheduler._review(TaskResult(wt.task_id, wt, "commit", ProcessResult(0))), 1
+        )
+        assert result.approved
+        assert scheduler.test_lock.locked()  # 红队没有获取或释放本地名额。
+    finally:
+        for _ in range(scheduler.config.local_test_concurrency):
+            scheduler.test_lock.release()

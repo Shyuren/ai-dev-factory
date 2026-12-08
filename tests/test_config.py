@@ -43,7 +43,9 @@ def test_environment_loading(required_env, monkeypatch):
         "ASTRA_A_CONCURRENCY": "4",
         "ASTRA_B_CONCURRENCY": "5",
         "SOL_CONCURRENCY": "6",
-        "LOCAL_TEST_CONCURRENCY": "2",
+        "LOCAL_TEST_CONCURRENCY": "4",
+        "CODEX_WIRE_API": "responses",
+        "LITELLM_API_KEY": "sk-test-proxy-env",
     }
     for name, value in overrides.items():
         monkeypatch.setenv(name, value)
@@ -61,12 +63,16 @@ def test_environment_loading(required_env, monkeypatch):
         settings.astra_b_concurrency,
         settings.sol_concurrency,
         settings.local_test_concurrency,
-    ) == (4, 5, 6, 2)
+    ) == (4, 5, 6, 4)
+    assert settings.codex_wire_api == "responses"
+    assert settings.litellm_api_key.get_secret_value() == "sk-test-proxy-env"
+    assert "sk-test-proxy-env" not in repr(settings)
 
 
 def test_dotenv_loading_and_environment_precedence(monkeypatch, tmp_path):
     dotenv = {**REQUIRED_ENV, "ALLOWED_USER_IDS": "[301, 302]", "PREVIEW_URL": "",
-              "ASTRA_A_CONCURRENCY": "7", "ASTRA_A_MODEL": "openai/example-model"}
+              "ASTRA_A_CONCURRENCY": "7", "ASTRA_A_MODEL": "openai/example-model",
+              "CODEX_WIRE_API": "responses", "LITELLM_API_KEY": "sk-test-proxy-dotenv"}
     (tmp_path / ".env").write_text(
         "\n".join(f"{key}={value}" for key, value in dotenv.items()), encoding="utf-8"
     )
@@ -76,6 +82,8 @@ def test_dotenv_loading_and_environment_precedence(monkeypatch, tmp_path):
     assert settings.astra_b_key.get_secret_value() == REQUIRED_ENV["ASTRA_B_KEY"]
     assert settings.allowed_user_ids == [301, 302]
     assert settings.astra_a_concurrency == 2
+    assert settings.codex_wire_api == "responses"
+    assert settings.litellm_api_key.get_secret_value() == "sk-test-proxy-dotenv"
     assert settings.preview_url is None
 
 
@@ -85,7 +93,9 @@ def test_defaults(required_env):
     assert settings.astra_a_concurrency == 1
     assert settings.astra_b_concurrency == 2
     assert settings.sol_concurrency == 3
-    assert settings.local_test_concurrency == 1
+    assert settings.local_test_concurrency == 2
+    assert settings.codex_wire_api == "chat"
+    assert settings.litellm_api_key.get_secret_value() == "sk-local-factory"
     assert settings.worktree_base_path == Path("worktrees")
     assert str(settings.litellm_base_url) == "http://127.0.0.1:4000/v1"
     assert settings.preview_url is None
@@ -135,7 +145,7 @@ def test_required_configuration_missing(required_env, monkeypatch, name):
         Settings()
 
 
-@pytest.mark.parametrize("name", [*REQUIRED_ENV, "WORKTREE_BASE_PATH"])
+@pytest.mark.parametrize("name", [*REQUIRED_ENV, "WORKTREE_BASE_PATH", "LITELLM_API_KEY"])
 def test_blank_required_values_rejected(required_env, monkeypatch, name):
     monkeypatch.setenv(name, "   ")
     with pytest.raises(ValidationError):
@@ -152,6 +162,7 @@ def test_invalid_url_rejected(required_env, monkeypatch, name):
 def test_gateway_routing_contract():
     path = Path(__file__).resolve().parents[1] / "orchestrator/litellm_config.yaml"
     config = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert config["general_settings"]["master_key"] == "os.environ/LITELLM_API_KEY"
     routes = config["model_list"]
     assert len(routes) == 3
     assert {route["model_name"]: route["litellm_params"]["max_parallel_requests"]
@@ -162,3 +173,28 @@ def test_gateway_routing_contract():
     assert router["retry_policy"]["RateLimitErrorRetries"] == 4
     for key in ("fallbacks", "context_window_fallbacks", "content_policy_fallbacks"):
         assert router[key] == []
+
+
+@pytest.mark.parametrize("wire_api", ["chat", "responses"])
+def test_wire_api_allowed_values(required_env, monkeypatch, wire_api):
+    monkeypatch.setenv("CODEX_WIRE_API", wire_api)
+    assert Settings().codex_wire_api == wire_api
+
+
+@pytest.mark.parametrize("wire_api", ["", "CHAT", "response", "completions", " responses "])
+def test_wire_api_rejects_unsupported_values(required_env, monkeypatch, wire_api):
+    monkeypatch.setenv("CODEX_WIRE_API", wire_api)
+    with pytest.raises(ValidationError, match="CODEX_WIRE_API"):
+        Settings()
+
+
+def test_proxy_config_environment_overrides_dotenv(required_env, monkeypatch, tmp_path):
+    (tmp_path / ".env").write_text(
+        "CODEX_WIRE_API=responses\nLITELLM_API_KEY=sk-test-file-key\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("CODEX_WIRE_API", "chat")
+    monkeypatch.setenv("LITELLM_API_KEY", "sk-test-process-key")
+    settings = Settings()
+    assert settings.codex_wire_api == "chat"
+    assert settings.litellm_api_key.get_secret_value() == "sk-test-process-key"
+    assert "sk-test-process-key" not in settings.model_dump_json()

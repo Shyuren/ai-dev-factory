@@ -485,12 +485,14 @@ class Scheduler:
         raise AssertionError("unreachable")
 
     def _cli_env(self, channel: str) -> dict[str, str]:
-        env = os.environ.copy()
-        # 不向子进程转交 Telegram 或其他渠道的密钥。
-        for name in ("TELEGRAM_BOT_TOKEN", "ASTRA_A_KEY", "ASTRA_B_KEY", "SOL_KEY"):
-            env.pop(name, None)
-        key = {"astra-a": self.config.astra_a_key, "astra-b": self.config.astra_b_key, "sol": self.config.sol_key}[channel]
-        env.update(OPENAI_BASE_URL=str(self.config.litellm_base_url), OPENAI_API_KEY=key.get_secret_value())
+        if channel not in self.channels:
+            raise ValueError(f"未知渠道：{channel}")
+        # 与 Settings 的大小写不敏感规则一致，移除继承的上游密钥。
+        hidden = {"TELEGRAM_BOT_TOKEN", "ASTRA_A_KEY", "ASTRA_B_KEY", "SOL_KEY",
+                  "OPENAI_API_KEY", "LITELLM_API_KEY"}
+        env = {name: value for name, value in os.environ.items() if name.upper() not in hidden}
+        env.update(OPENAI_BASE_URL=str(self.config.litellm_base_url),
+                   OPENAI_API_KEY=self.config.litellm_api_key.get_secret_value())
         return env
 
     async def _cli(self, task_id: str, channel: str, prompt: str, cwd: Path, *, review: bool = False, extra: Sequence[str] = ()) -> ProcessResult:
@@ -501,7 +503,7 @@ class Scheduler:
                    "-c", 'model_providers.factory.name="LiteLLM"',
                    "-c", f'model_providers.factory.base_url={json.dumps(str(self.config.litellm_base_url))}',
                    "-c", 'model_providers.factory.env_key="OPENAI_API_KEY"',
-                   "-c", 'model_providers.factory.wire_api="responses"',
+                   "-c", f'model_providers.factory.wire_api={json.dumps(self.config.codex_wire_api)}',
                    "--sandbox", "read-only" if review else "workspace-write", *extra, "--", prompt)
         return await self.runner.run(task_id, command, cwd=cwd, env=self._cli_env(channel))
 
@@ -540,8 +542,8 @@ class Scheduler:
                 if type(data.get("approved")) is not bool or not isinstance(data.get("summary"), str):
                     raise ValueError("红队未返回有效审查结果")
                 return ReviewResult(data["approved"], data["summary"])
-        async with self.test_lock:
-            review = await self.dispatch("sol", operation)
+        # 远程审查和退避不占本地测试名额；需要本地测试时单独使用 run_tests。
+        review = await self.dispatch("sol", operation)
         if not isinstance(review, ReviewResult) or type(review.approved) is not bool:
             raise ValueError("红队钩子必须返回 ReviewResult")
         return review
@@ -629,7 +631,7 @@ class Scheduler:
     async def run_race(
         self, task_id: str, prompt: str, test_command: Sequence[str],
         select: Callable[[tuple[RaceCandidate, ...]], Awaitable[str]],
-        *, channels: tuple[str, str] = CORE_CHANNELS,
+        *, channels: tuple[str, str] = ("astra-b", "astra-b"),
     ) -> TaskResult:
         """[RACE]：并行独立实现，评审通过者的 Diff，由 select 返回任务 ID。"""
         if not TASK_ID.fullmatch(task_id) or len(task_id) > 59:

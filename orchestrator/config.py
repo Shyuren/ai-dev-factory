@@ -29,16 +29,18 @@ class Settings(BaseSettings):
     astra_b_key: SecretStr
     sol_key: SecretStr
     litellm_base_url: HttpUrl = HttpUrl("http://127.0.0.1:4000/v1")
+    litellm_api_key: SecretStr = SecretStr("sk-local-factory")
+    codex_wire_api: str = "chat"
     target_repo_path: Path
     worktree_base_path: Path = Path("worktrees")
     preview_url: HttpUrl | None = None
     astra_a_concurrency: PositiveInt = 1
     astra_b_concurrency: PositiveInt = 2
     sol_concurrency: PositiveInt = 3
-    local_test_concurrency: PositiveInt = 1
+    local_test_concurrency: PositiveInt = 2
 
     @field_validator(
-        "telegram_bot_token", "astra_a_key", "astra_b_key", "sol_key", mode="before"
+        "telegram_bot_token", "astra_a_key", "astra_b_key", "sol_key", "litellm_api_key", mode="before"
     )
     @classmethod
     def validate_secret(cls, value: Any) -> Any:
@@ -46,6 +48,13 @@ class Settings(BaseSettings):
         if not isinstance(raw, str) or not raw.strip():
             raise ValueError("密钥不能为空")
         return raw.strip()
+
+    @field_validator("codex_wire_api")
+    @classmethod
+    def validate_wire_api(cls, value: str) -> str:
+        if value not in {"chat", "responses"}:
+            raise ValueError('CODEX_WIRE_API 仅允许 "chat" 或 "responses"')
+        return value
 
     @field_validator("allowed_user_ids", mode="before")
     @classmethod

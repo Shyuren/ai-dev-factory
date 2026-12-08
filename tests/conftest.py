@@ -20,5 +20,5 @@ def remote_config(tmp_path, monkeypatch):
         allowed_user_ids=[101, 202], astra_a_key="astra-a-test-secret",
         astra_b_key="astra-b-test-secret", sol_key="sol-test-secret",
         target_repo_path=repo, worktree_base_path=tmp_path / "worktrees",
-        preview_url="https://preview.example/project",
+        preview_url="https://preview.example/project", litellm_api_key="sk-test-remote-proxy",
     )

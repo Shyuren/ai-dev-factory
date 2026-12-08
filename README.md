@@ -23,8 +23,8 @@ flowchart TD
 
 | 路由 | 默认并发 | 职责 |
 | --- | --- | --- |
-| `astra-a` | 1 | 午间架构与安全终审；赛马的默认候选之一 |
-| `astra-b` | 2 | 默认核心实现与修复 |
+| `astra-a` | 1 | 午间架构与安全终审；12:00–20:00 可用，赛马需显式选用 |
+| `astra-b` | 2 | 默认核心实现与修复；全天赛马的两个候选共享该渠道 |
 | `sol` | 3 | 提交后的独立红队审查；禁止用作核心任务自动降级路由 |
 
 防 429 分两层：
@@ -107,9 +107,11 @@ sudo -u ai-factory nano /srv/ai-dev-factory/.env
 - `ASTRA_A_MODEL` / `ASTRA_A_API_BASE`、`ASTRA_B_MODEL` / `ASTRA_B_API_BASE`、`SOL_MODEL` / `SOL_API_BASE`：真实供应商模型标识及 API 地址，不能保留模板中的占位值。OpenAI 兼容上游模型标识一般采用 `openai/<真实模型名>`。
 - `TARGET_REPO_PATH=/srv/target-repo` 和 `WORKTREE_BASE_PATH=/srv/ai-dev-factory/worktrees`：建议使用绝对路径。
 - `LITELLM_BASE_URL=http://127.0.0.1:4000/v1`：与网关监听地址一致。
+- `LITELLM_API_KEY`：本地网关专用密钥，生产环境必须将示例 `sk-local-factory` 替换为独立随机密钥。网关 `master_key`、CLI 的 `OPENAI_API_KEY` 和午间终审鉴权使用同一值；CLI 环境会移除上游密钥，不再把供应商密钥作为客户端鉴权。
+- `CODEX_WIRE_API=chat`：CLI 的 wire API，严格只接受 `chat` 或 `responses`；根据安装的 Codex 版本及网关支持的协议选择。
 - `PREVIEW_URL`：交付通知展示的预览链接；无预览部署时可留空。系统不会自动部署预览站点。
 
-保留 `LOCAL_TEST_CONCURRENCY=1`。渠道默认并发为 `ASTRA_A_CONCURRENCY=1`、`ASTRA_B_CONCURRENCY=2`、`SOL_CONCURRENCY=3`。
+4 核 12 GB 服务器默认使用 `LOCAL_TEST_CONCURRENCY=2`，小内存服务器可覆盖为 `1`。渠道默认并发为 `ASTRA_A_CONCURRENCY=1`、`ASTRA_B_CONCURRENCY=2`、`SOL_CONCURRENCY=3`。
 
 `.env` 同时供 pydantic-settings 和 systemd `EnvironmentFile` 使用：采用一行一个 `KEY=value`，不加 `export`，不使用 `$HOME`、`${VAR}`、`~` 或 shell 命令替换；复杂值用引号包裹。环境变量优先于 `.env`，相对路径以进程工作目录为准。不要 `source .env`，也不要把配置值写入命令行参数。
 
@@ -176,7 +178,7 @@ sudo systemctl status litellm.service ai-factory.service --no-pager
 sudo journalctl -u litellm.service -u ai-factory.service -n 100 --no-pager
 ```
 
-网关只监听 `127.0.0.1:4000`，不要把这个无额外网关认证的端口暴露到公网。健康检查只验证代理存活；默认 CLI 使用 Responses API，终审使用 Chat Completions 和 JSON Schema 输出，真实网关及上游必须支持相应接口。
+网关只监听 `127.0.0.1:4000`，网关已启用 `LITELLM_API_KEY` 鉴权，仍建议保持仅本机可访问。健康检查只验证代理存活；CLI 默认选择 `chat`，可通过 `CODEX_WIRE_API=responses` 切换，终审使用 Chat Completions 和 JSON Schema 输出，安装的 CLI、网关及上游必须支持所选接口。
 
 模板采用单个 LiteLLM worker、`Restart=always`、`RestartSec=5` 和开机启用。主服务通过 `Wants`/`After` 排在网关后启动，但启动顺序不代表上游已就绪。首次部署先确认网关健康，配置有误时查看日志修复，避免一直重启。
 
@@ -213,7 +215,7 @@ sudo -u ai-factory -H sh -c \
 
 ## 小内存服务器：1.5 核 / 4 GB
 
-保持 `LOCAL_TEST_CONCURRENCY=1`，不要在测试命令中另开大量并行 worker。这个锁仅控制调度器启动的测试和红队阶段，不限制 CLI 自行执行的命令、cron 或其他进程。必要时将 `ASTRA_B_CONCURRENCY` 和 `SOL_CONCURRENCY` 都降至 1，并同步调整网关 YAML，再重启两个服务。
+保持 `LOCAL_TEST_CONCURRENCY=1`，不要在测试命令中另开大量并行 worker。这个锁仅控制 `run_tests()` 启动的本地测试，不限制红队远程审查、CLI 自行执行的命令、cron 或其他进程。红队远程思考及 429 退避不会占用测试名额；红队需要受控本地测试时应调用 `run_tests()`。必要时将 `ASTRA_B_CONCURRENCY` 和 `SOL_CONCURRENCY` 都降至 1，并同步调整网关 YAML，再重启两个服务。
 
 先用 `free -h`、`swapon --show` 和 `df -h /` 检查内存、已有 Swap 与磁盘空间。没有 Swap 时，可在支持普通 swapfile 的文件系统（如 ext4）上配置 2 GiB；Btrfs 等文件系统应使用对应发行版的配置方法。下列命令只在 `/swapfile` 不存在时创建，不覆盖现有文件：
 
@@ -240,8 +242,8 @@ Swap 用来缓冲内存峰值，不能替代物理内存或提高测试速度。
 - `Settings()` 显式读取当前工作目录 `.env`，支持 `_env_file=` 指定路径；导入模块无启动副作用。白名单为空时没有任何获准用户，无效配置加载即报错。
 - `Scheduler.enqueue(QueuedTask(...))` / `serve(handler)` 提供单消费者 FIFO 队列。`pause()` 不打断当前任务，`stop_current()` 停止当前任务并暂停。
 - `run_task(worktree, prompt, test_command)` 要求干净且归本管理器所有的 worktree。连续三次测试失败将保存补丁/日志，执行 `git reset --mixed HEAD` 和 `git checkout -- .`，回调告警并熔断；未跟踪文件保留，不执行 `git clean`。
-- 默认红队使用独立 `sol` CLI 和结构化批准结果；退出码 0 不代表批准，审查后修改了候选内容也不能交付。`red_team_hook` 可替换审查器，但在渠道锁/测试锁内执行，不能重复获取这些锁。
-- `run_race(task_id, prompt, test_command, select)` 同时运行两个 Astra 候选，由异步 `select` 根据通过门禁候选的完整 Diff 返回任务 ID，再尝试安全快进合并。默认 Telegram 消费者不解析 `[RACE]` 前缀，赛马框架需显式接入。
+- 默认红队使用独立 `sol` CLI 和结构化批准结果；退出码 0 不代表批准，审查后修改了候选内容也不能交付。`red_team_hook` 可替换审查器，在 `sol` 渠道调度内执行，不占本地测试锁；需要本地测试时可调用 `run_tests()`，不要重复获取 `sol` 渠道锁。
+- `run_race(task_id, prompt, test_command, select)` 默认用 `("astra-b", "astra-b")` 运行两个独立候选，共享该渠道的并发和错峰限制；在 Astra-A 可用时可显式传入 `channels=("astra-a", "astra-b")`。由异步 `select` 根据通过门禁候选的完整 Diff 返回任务 ID，再尝试安全快进合并。默认 Telegram 消费者不解析 `[RACE]` 前缀，赛马框架需显式接入。
 - `send_milestone()` 接收文本、`Milestone` 或 `Alert`，支持方案待确认、单任务交付、三轮熔断告警、午间终审报告。消息分片、去重后仅向白名单推送。
 
 当前的队列、待确认回调和熔断计数存于内存；systemd 重启不会恢复执行状态，也不会自动重放 `INBOX.md`。重启后先查看 `/status`、INBOX 与 worktree，确认未完成需求再重新入队，避免重复执行。失败现场和历史分支不会被自动覆盖或删除。
@@ -258,6 +260,8 @@ systemd-analyze verify deploy/litellm.service deploy/ai-factory.service
 ```
 
 测试使用 Mock 网络、可控时钟、临时文件和临时 Git 仓库/本地子进程，不调用真实 Telegram 或模型服务。安装器测试使用模拟解释器，不安装系统服务。部署时仍需完成前述真实网关与 Telegram 验证。
+
+升级到本次生产配置时，在已有 `.env` 中显式补充 `LITELLM_API_KEY` 和 `CODEX_WIRE_API`，并按服务器资源设置 `LOCAL_TEST_CONCURRENCY=2`；安装器不会覆盖已有 `.env`。Python 的默认网关 Key 不会自动导出给 LiteLLM 进程。
 
 修改 `.env` 后执行 `sudo systemctl restart litellm.service ai-factory.service`，让 systemd 重新读取环境。升级应用前先暂停任务、查看状态并停止主服务；检查待确认方案和未完成 worktree 后再更新依赖、运行测试、启动服务。
 
