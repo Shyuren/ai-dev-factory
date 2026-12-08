@@ -20,7 +20,10 @@ import tempfile
 import time
 from typing import Any, Awaitable, Callable, Sequence, TypeVar
 
+import httpx
+
 from .config import Settings
+from .astra_policy import AstraAPolicy, AstraAUnavailable
 
 T = TypeVar("T")
 CORE_CHANNELS = ("astra-a", "astra-b")
@@ -68,6 +71,23 @@ def _is_rate_limit(value: Any) -> bool:
     else:
         text = ""
     return bool(RATE_LIMIT.search(text))
+
+
+def _astra_a_retryable(value: Any) -> bool:
+    if _is_rate_limit(value):
+        return True
+    if isinstance(value, (httpx.TransportError, TimeoutError, ConnectionError)):
+        return True
+    response = getattr(value, "response", None)
+    status = getattr(response, "status_code", None) or getattr(value, "status_code", 0)
+    if isinstance(status, int) and 500 <= status <= 599:
+        return True
+    if isinstance(value, ProcessResult):
+        return bool(re.search(
+            r"\b5\d\d\b|TimeoutError|timed?\s*out|ConnectionError|connection (?:refused|reset)",
+            value.stdout + "\n" + value.stderr, re.IGNORECASE,
+        ))
+    return False
 
 
 class ProcessRunner:
@@ -293,6 +313,7 @@ class QueuedTask:
     task_id: str
     prompt: str
     user_id: int
+    race: bool = False
 
 
 @dataclass(frozen=True)
@@ -307,6 +328,7 @@ class Scheduler:
     def __init__(
         self, config: Settings, *, runner: ProcessRunner | None = None,
         clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], float] = time.time,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         jitter: Callable[[float, float], float] = random.uniform,
         alert_callback: Callable[[Alert], Awaitable[None]] | None = None,
@@ -315,6 +337,7 @@ class Scheduler:
     ):
         self.config = config
         self.runner = runner or ProcessRunner()
+        self.astra_a_policy = AstraAPolicy(config.inbox_file_path.parent, config.astra_a_cooldown_seconds, wall_clock)
         self.worktrees = WorktreeManager(config.target_repo_path, config.worktree_base_path, self.runner)
         self.channels = {
             name: _Channel(limit, clock, sleep) for name, limit in (
@@ -457,7 +480,9 @@ class Scheduler:
         await asyncio.gather(*(self.runner.stop(key) for key in ids))
 
     async def dispatch(self, channel: str, operation: Callable[[], Awaitable[T]]) -> T:
-        """最多四次尝试，所有尝试保持原路由；退避不占并发名额。"""
+        """Astra-A 最多三次尝试并持久化冷却；其他渠道保留 429 重试。"""
+        if channel == "astra-a":
+            return await self._dispatch_astra_a(operation)
         gate = self.channels[channel]
         for attempt in range(4):
             delay = (10, 30, 90)[attempt] if attempt < 3 else 0
@@ -484,6 +509,41 @@ class Scheduler:
             await self.sleep(delay)
         raise AssertionError("unreachable")
 
+    async def _dispatch_astra_a(self, operation: Callable[[], Awaitable[T]]) -> T:
+        gate = self.channels["astra-a"]
+        async with self.astra_a_policy.request_cycle():
+            for attempt in range(3):
+                async with gate.slot():
+                    self.astra_a_policy.check()
+                    try:
+                        result = await operation()
+                    except Exception as exc:
+                        if not _astra_a_retryable(exc):
+                            await gate.error()
+                            raise
+                    else:
+                        if not _astra_a_retryable(result):
+                            return result
+                    await gate.error()
+                    if attempt == 2:
+                        self.astra_a_policy.trip()
+                        raise AstraAUnavailable("astra-a 连续三次不可用，已进入冷却；未切换核心任务渠道")
+                delay = (20, 60)[attempt]
+                await self.sleep(delay + self.jitter(0, delay * 0.1))
+        raise AssertionError("unreachable")
+
+    async def dispatch_once(self, channel: str, operation: Callable[[], Awaitable[T]]) -> T:
+        """用于单次 Diff 裁判；遵守限流和错峰，不放大一次裁判请求。"""
+        if channel == "astra-a":
+            raise ValueError("astra-a 必须使用带冷却策略的 dispatch")
+        gate = self.channels[channel]
+        async with gate.slot():
+            try:
+                return await operation()
+            except Exception as exc:
+                await gate.error(degrade=channel == "astra-b" and _is_rate_limit(exc))
+                raise
+
     def _cli_env(self, channel: str) -> dict[str, str]:
         if channel not in self.channels:
             raise ValueError(f"未知渠道：{channel}")
@@ -503,6 +563,8 @@ class Scheduler:
                    "-c", 'model_providers.factory.name="LiteLLM"',
                    "-c", f'model_providers.factory.base_url={json.dumps(str(self.config.litellm_base_url))}',
                    "-c", 'model_providers.factory.env_key="OPENAI_API_KEY"',
+                   "-c", 'model_providers.factory.request_max_retries=0',
+                   "-c", 'model_providers.factory.stream_max_retries=0',
                    "-c", f'model_providers.factory.wire_api={json.dumps(self.config.codex_wire_api)}',
                    "--sandbox", "read-only" if review else "workspace-write", *extra, "--", prompt)
         return await self.runner.run(task_id, command, cwd=cwd, env=self._cli_env(channel))

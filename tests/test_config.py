@@ -168,9 +168,10 @@ def test_gateway_routing_contract():
     assert {route["model_name"]: route["litellm_params"]["max_parallel_requests"]
             for route in routes} == {"astra-a": 1, "astra-b": 2, "sol": 3}
     router = config["router_settings"]
-    assert router["num_retries"] == 4
-    assert router["retry_after"] == 15
-    assert router["retry_policy"]["RateLimitErrorRetries"] == 4
+    assert router["num_retries"] == 0
+    assert "retry_policy" not in router
+    assert config["litellm_settings"]["num_retries"] == 0
+    assert config["general_settings"]["background_health_checks"] is False
     for key in ("fallbacks", "context_window_fallbacks", "content_policy_fallbacks"):
         assert router[key] == []
 
@@ -198,3 +199,53 @@ def test_proxy_config_environment_overrides_dotenv(required_env, monkeypatch, tm
     assert settings.codex_wire_api == "chat"
     assert settings.litellm_api_key.get_secret_value() == "sk-test-process-key"
     assert "sk-test-process-key" not in settings.model_dump_json()
+
+
+def test_production_policy_defaults(required_env):
+    config = Settings()
+    assert config.astra_a_cooldown_seconds == 1800
+    assert config.daily_review_fallback_to_astra_b is True
+    assert config.auto_merge_to_dev is True
+    assert config.inbox_file_path == Path("/var/lib/ai-factory/state/INBOX.md")
+    assert not config.inbox_file_path.is_relative_to(config.target_repo_path)
+
+
+def test_production_policy_environment(required_env, monkeypatch, tmp_path):
+    values = {
+        "ASTRA_A_COOLDOWN_SECONDS": "3600", "DAILY_REVIEW_FALLBACK_TO_ASTRA_B": "false",
+        "AUTO_MERGE_TO_DEV": "false", "INBOX_FILE_PATH": str(tmp_path / "state/INBOX.md"),
+        "ASTRA_A_API_BASE": "https://direct.example/v1", "ASTRA_A_MODEL": "openai/custom-model",
+    }
+    for key, value in values.items():
+        monkeypatch.setenv(key, value)
+    config = Settings()
+    assert config.astra_a_cooldown_seconds == 3600
+    assert config.daily_review_fallback_to_astra_b is False
+    assert config.auto_merge_to_dev is False
+    assert config.inbox_file_path == tmp_path / "state/INBOX.md"
+    assert str(config.astra_a_api_base) == "https://direct.example/v1"
+    assert config.astra_a_model == "openai/custom-model"
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "1.5", "bad"])
+def test_invalid_cooldown_rejected(required_env, monkeypatch, value):
+    monkeypatch.setenv("ASTRA_A_COOLDOWN_SECONDS", value)
+    with pytest.raises(ValidationError):
+        Settings()
+
+
+def test_inbox_in_target_repo_rejected(required_env, monkeypatch, tmp_path):
+    monkeypatch.setenv("TARGET_REPO_PATH", str(tmp_path / "repo"))
+    monkeypatch.setenv("INBOX_FILE_PATH", str(tmp_path / "repo/state/INBOX.md"))
+    with pytest.raises(ValidationError, match="之外"):
+        Settings()
+
+
+def test_inbox_symlink_into_target_repo_rejected(required_env, monkeypatch, tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (tmp_path / "outside").symlink_to(repo, target_is_directory=True)
+    monkeypatch.setenv("TARGET_REPO_PATH", str(repo))
+    monkeypatch.setenv("INBOX_FILE_PATH", str(tmp_path / "outside/INBOX.md"))
+    with pytest.raises(ValidationError, match="之外"):
+        Settings()

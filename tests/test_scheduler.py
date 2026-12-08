@@ -66,6 +66,7 @@ def config(repo, tmp_path, monkeypatch):
     return Settings(
         _env_file=None, telegram_bot_token="telegram-secret", astra_a_key="a-secret",
         astra_b_key="b-secret", sol_key="sol-secret", target_repo_path=repo,
+        inbox_file_path=tmp_path / "state" / "INBOX.md",
         worktree_base_path=tmp_path / "worktrees", litellm_api_key="sk-test-scheduler-proxy",
     )
 
@@ -870,3 +871,164 @@ async def test_review_runs_even_when_all_local_test_slots_are_occupied(scheduler
     finally:
         for _ in range(scheduler.config.local_test_concurrency):
             scheduler.test_lock.release()
+
+
+@pytest.mark.parametrize("failure", ["429", "500", "http500", "timeout", "connection", "cli_timeout", "cli500"])
+async def test_astra_a_three_attempts_persistent_cooldown_and_recovery(config, clock, failure):
+    from orchestrator.astra_policy import AstraAUnavailable
+    request = httpx.Request("POST", "https://astra.example/v1/chat/completions")
+    response = httpx.Response(503, request=request)
+    failures = {
+        "429": ProcessResult(1, stderr="RateLimitError: 429"),
+        "500": response,
+        "http500": httpx.HTTPStatusError("busy", request=request, response=response),
+        "timeout": httpx.ReadTimeout("timed out"),
+        "connection": httpx.ConnectError("connection refused"),
+        "cli_timeout": ProcessResult(1, stderr="TimeoutError"),
+        "cli500": ProcessResult(1, stderr="HTTP 502"),
+    }
+    scheduler = Scheduler(config, clock=clock, wall_clock=clock, sleep=clock.sleep, jitter=lambda a, b: b)
+    operation = AsyncMock(side_effect=[failures[failure]] * 3)
+    with pytest.raises(AstraAUnavailable, match="三次"):
+        await scheduler.dispatch("astra-a", operation)
+    assert operation.await_count == 3
+    assert clock.delays == [22, 66]
+    state = json.loads(scheduler.astra_a_policy.path.read_text())
+    assert state["cooldown_until"] == clock() + 1800
+    assert scheduler.channels["astra-b"].last_dispatch is None
+    assert scheduler.channels["sol"].last_dispatch is None
+    blocked = AsyncMock(return_value="recovered")
+    for instance in (scheduler, Scheduler(config, clock=clock, wall_clock=clock, sleep=clock.sleep)):
+        with pytest.raises(AstraAUnavailable, match="冷却中"):
+            await instance.dispatch("astra-a", blocked)
+    blocked.assert_not_awaited()
+    clock.now = state["cooldown_until"] - 1
+    with pytest.raises(AstraAUnavailable):
+        await scheduler.dispatch("astra-a", blocked)
+    clock.now += 1
+    assert await scheduler.dispatch("astra-a", blocked) == "recovered"
+    blocked.assert_awaited_once()
+
+
+async def test_astra_a_backoff_20_60_success_does_not_trip(config, clock):
+    scheduler = Scheduler(config, clock=clock, wall_clock=clock, sleep=clock.sleep, jitter=lambda a, b: 0)
+    operation = AsyncMock(side_effect=[RateLimitError(), httpx.ConnectError("offline"), "done"])
+    assert await scheduler.dispatch("astra-a", operation) == "done"
+    assert clock.delays == [20, 60]
+    assert not scheduler.astra_a_policy.path.exists()
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404])
+async def test_astra_a_permanent_http_error_is_not_retried(config, clock, status):
+    request = httpx.Request("POST", "https://astra.example")
+    error = httpx.HTTPStatusError("invalid", request=request, response=httpx.Response(status, request=request))
+    scheduler = Scheduler(config, clock=clock, wall_clock=clock, sleep=clock.sleep)
+    operation = AsyncMock(side_effect=error)
+    with pytest.raises(httpx.HTTPStatusError):
+        await scheduler.dispatch("astra-a", operation)
+    operation.assert_awaited_once()
+    assert not clock.delays and not scheduler.astra_a_policy.path.exists()
+
+
+async def test_queued_astra_a_cycle_cannot_bypass_cooldown(config, clock):
+    from orchestrator.astra_policy import AstraAUnavailable
+    backing_off, release = asyncio.Event(), asyncio.Event()
+
+    async def sleep(seconds):
+        backing_off.set()
+        await release.wait()
+        await clock.sleep(seconds)
+
+    first = Scheduler(config, clock=clock, wall_clock=clock, sleep=sleep, jitter=lambda a, b: 0)
+    second = Scheduler(config, clock=clock, wall_clock=clock, sleep=clock.sleep)
+    operation = AsyncMock(side_effect=RateLimitError())
+    forbidden = AsyncMock()
+    a = asyncio.create_task(first.dispatch("astra-a", operation))
+    await asyncio.wait_for(backing_off.wait(), 1)
+    b = asyncio.create_task(second.dispatch("astra-a", forbidden))
+    await settle()
+    forbidden.assert_not_awaited()
+    release.set()
+    results = await asyncio.wait_for(asyncio.gather(a, b, return_exceptions=True), 2)
+    assert all(isinstance(result, AstraAUnavailable) for result in results)
+    assert operation.await_count == 3
+    forbidden.assert_not_awaited()
+
+
+async def test_cancel_astra_a_retry_releases_shared_lock(config, clock):
+    backing_off = asyncio.Event()
+
+    async def sleep(seconds):
+        backing_off.set()
+        await asyncio.Event().wait()
+
+    first = Scheduler(config, clock=clock, wall_clock=clock, sleep=sleep, jitter=lambda a, b: 0)
+    job = asyncio.create_task(first.dispatch("astra-a", AsyncMock(side_effect=RateLimitError())))
+    await asyncio.wait_for(backing_off.wait(), 1)
+    job.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await job
+    second = Scheduler(config, clock=clock, wall_clock=clock, sleep=clock.sleep)
+    assert await asyncio.wait_for(second.dispatch("astra-a", AsyncMock(return_value="ok")), 1) == "ok"
+    assert not first.astra_a_policy.path.exists()
+
+
+async def test_corrupt_cooldown_state_fails_closed(config, clock):
+    scheduler = Scheduler(config, clock=clock, wall_clock=clock, sleep=clock.sleep)
+    scheduler.astra_a_policy.directory.mkdir(parents=True)
+    scheduler.astra_a_policy.path.write_text('{"cooldown_until": "broken"}')
+    operation = AsyncMock()
+    with pytest.raises(ValueError):
+        await scheduler.dispatch("astra-a", operation)
+    operation.assert_not_awaited()
+
+
+async def test_initialization_and_idle_do_not_probe_astra_a(config, clock):
+    runner = Mock()
+    runner.run = AsyncMock()
+    scheduler = Scheduler(config, runner=runner, clock=clock, wall_clock=clock, sleep=clock.sleep)
+    await settle()
+    assert scheduler.channels["astra-a"].last_dispatch is None
+    assert not scheduler.astra_a_policy.path.exists()
+    runner.run.assert_not_awaited()
+
+
+@pytest.mark.parametrize("dev_changes", [False, True])
+async def test_main_auto_merge_in_real_git_or_preserves_diverged_branch(scheduler, dev_changes):
+    from orchestrator.main import process_request
+    from orchestrator.scheduler import QueuedTask
+    bot = Mock()
+    bot.wait_for_approval = AsyncMock()
+    bot.send_milestone = AsyncMock()
+
+    async def implement(task_id, channel, prompt, cwd, **kwargs):
+        (cwd / "app.py").write_text("VALUE = 42\n")
+        return ProcessResult(0)
+
+    async def review(result):
+        if dev_changes:
+            repo = scheduler.config.target_repo_path
+            (repo / "independent.txt").write_text("concurrent change")
+            git(repo, "add", "independent.txt")
+            git(repo, "commit", "-m", "concurrent dev work")
+        return ReviewResult(True, "approved")
+
+    scheduler._cli = AsyncMock(side_effect=implement)
+    scheduler.red_team_hook = review
+    await process_request(QueuedTask("auto", "implement", 101), scheduler, bot,
+                          [sys.executable, "-B", "-c", "from app import VALUE; assert VALUE == 42"])
+    repo = scheduler.config.target_repo_path
+    text = bot.send_milestone.call_args.args[0].text
+    branch_commit = git(repo, "rev-parse", "ai/auto")
+    if dev_changes:
+        assert "dev 已改变" in text and "保留" in text
+        assert (scheduler.config.worktree_base_path / "auto").exists()
+        assert git(repo, "rev-parse", "dev") != branch_commit
+        assert (repo / "app.py").read_text() == "VALUE = 1\n"
+        assert (repo / "independent.txt").exists()
+    else:
+        assert "已快进合入 dev" in text
+        assert git(repo, "rev-parse", "dev") == branch_commit
+        assert not (scheduler.config.worktree_base_path / "auto").exists()
+        assert (repo / "app.py").read_text() == "VALUE = 42\n"
+    assert git(repo, "status", "--porcelain") == ""

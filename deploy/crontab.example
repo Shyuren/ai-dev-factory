@@ -3,7 +3,8 @@
 # CRON_TZ 需要 cron 实现支持；不支持时按系统/cron 守护进程的时区调度。
 SHELL=/bin/sh
 PATH=/srv/ai-dev-factory/.venv/bin:/var/lib/ai-factory/.local/bin:/usr/local/bin:/usr/bin:/bin
-CRON_TZ=America/New_York
+CRON_TZ=Asia/Shanghai
+# 三个窗口仅检查待审提交；无提交时不请求模型，不是渠道测活。
 # .env 由 Python 从 WorkingDirectory 加载；不要在 cron 中 source .env 或写明文密钥。
 # umask 保护日志，flock 防止上一次终审尚未结束时重复启动。
-30 12 * * * cd /srv/ai-dev-factory && (umask 077; /usr/bin/flock -n /srv/ai-dev-factory/.venv/daily-review.lock /srv/ai-dev-factory/.venv/bin/python -m orchestrator.daily_review >> /srv/ai-dev-factory/daily_review.log 2>&1)
+30 12,16,21 * * * cd /srv/ai-dev-factory && (umask 077; /usr/bin/flock -n /srv/ai-dev-factory/.venv/daily-review.lock /srv/ai-dev-factory/.venv/bin/python -m orchestrator.daily_review >> /srv/ai-dev-factory/daily_review.log 2>&1)

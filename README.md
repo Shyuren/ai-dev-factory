@@ -1,6 +1,6 @@
 # ai-dev-factory
 
-Python 3.10+ 的 AI 开发服务：Telegram 远程交互、异步调度、独立 Git worktree、测试与红队门禁，以及每日午间终审。模型在远端运行，服务器负责 CLI、Git、测试和网关转发。
+Python 3.10+ 的 AI 开发服务：Telegram 远程交互、异步调度、独立 Git worktree、测试与红队门禁，以及每日三个窗口的终审。模型在远端运行，服务器负责 CLI、Git、测试和网关转发。
 
 ## 系统架构与模型分工
 
@@ -11,28 +11,29 @@ flowchart TD
     Q --> S[调度器：并发 / 错峰 / 退避]
     S --> W[独立 worktree + codex exec]
     W --> G[本机 LiteLLM 网关]
-    G --> A[astra-a：终审 / 赛马候选]
     G --> C[astra-b：核心实现]
     G --> R[sol：独立红队]
     W --> T[本地测试锁 + 测试门禁]
     T --> D[独立分支交付与 Telegram 通知]
-    CR[cron 每天 12:30] --> DR[dev 相对 main 的完整 Diff + SPEC]
-    DR --> G
+    CR[上海时间 12:30 / 16:30 / 21:30] --> DR[dev 相对 main 的完整 Diff + SPEC]
+    DR --> A[astra-a：直连架构与安全终审]
+    A -->|不可用或冷却，同级回退| G
     DR --> M[明确批准并复核 SHA 后快进合入 main]
 ```
 
 | 路由 | 默认并发 | 职责 |
 | --- | --- | --- |
-| `astra-a` | 1 | 午间架构与安全终审；12:00–20:00 可用，赛马需显式选用 |
+| `astra-a` | 1 | 架构与安全终审；10:00–24:00 不固定可用，默认直连，不参与 Telegram 多轮 Agent/赛马 |
 | `astra-b` | 2 | 默认核心实现与修复；全天赛马的两个候选共享该渠道 |
 | `sol` | 3 | 提交后的独立红队审查；禁止用作核心任务自动降级路由 |
 
 防 429 分两层：
 
-- 调度器为三个渠道分别建立信号量，同渠道相邻派发至少间隔 5 秒。遇到日志中的 429 / `RateLimitError` 或接口限流，仍在原渠道重试，依次等待 `10 / 30 / 90` 秒，各加 `0–10%` 抖动，最多四次尝试；退避期间释放并发名额。
+- 调度器为三个渠道分别建立信号量，同渠道相邻派发至少间隔 5 秒。`astra-b` / `sol` 遇到日志中的 429 / `RateLimitError` 或接口限流，仍在原渠道重试，依次等待 `10 / 30 / 90` 秒，各加 `0–10%` 抖动，最多四次尝试；退避期间释放并发名额。
+- `astra-a` 只对 429、超时、5xx、连接错误进行最多两次重试：`20 / 60` 秒加 `0–10%` 抖动，总计最多三次尝试。耗尽后进入 `ASTRA_A_COOLDOWN_SECONDS` 冷却（默认 1800 秒）。冷却期间不发送请求，也不在冷却到期后自动探活；仅有真实任务时才会再次调用。认证/参数错误不重试，审查打回和无效 JSON 不触发同级回退。
 - `astra-b` 触发 429 且配置并发大于 1 时临时降为 1。已有任务继续完成；连续 600 秒无渠道错误后恢复，新的错误会重置计时。
-- 网关 YAML 的并发上限固定为 `1 / 2 / 3`，配置 `num_retries: 4`、`retry_after: 15` 及 429 重试策略，所有 fallback 列表为空。应用和网关重试可能叠加；不能把调度器的四次尝试当成上游请求总次数。
-- `.env` 中的并发值不会改写 YAML。修改上限时协调两处配置；cron 与主服务的本地信号量不跨进程共享，仍需保留网关限制。
+- 网关 YAML 的并发上限保持 `1 / 2 / 3`，Router 和底层 LiteLLM 的 `num_retries` 均为 `0`，移除旧的 429 retry_policy，所有 fallback 列表为空；Codex provider 的请求/流重试也设为 `0`。重试预算由应用管理，避免多层重试相乘。网关后台健康检查关闭，禁止添加针对 Astra-A 的定时测试请求。
+- `.env` 中的并发值不会改写 YAML。修改上限时协调两处配置；Astra-B/Sol 的本地信号量不跨进程共享，仍需保留网关限制。Astra-A 的失败周期通过 Linux 文件锁跨进程串行化，冷却时间戳原子写入 `INBOX_FILE_PATH` 所在目录的 `astra-a-cooldown.json`，cron 和主服务必须使用相同状态目录与账户；重启不会清除冷却。损坏的状态文件会阻止请求，需人工检查，不能直接当作冷却结束。
 
 ## 仓库结构
 
@@ -42,6 +43,7 @@ ai-dev-factory/
 ├── requirements.txt
 ├── orchestrator/
 │   ├── config.py                # pydantic-settings 配置校验
+│   ├── astra_policy.py          # Astra-A 共享冷却与跨进程请求周期锁
 │   ├── scheduler.py             # 队列、CLI、worktree、赛马、熔断
 │   ├── bot.py                   # 白名单、控制指令、结构化通知
 │   ├── main.py                  # 单事件循环主入口
@@ -106,14 +108,26 @@ sudo -u ai-factory nano /srv/ai-dev-factory/.env
 - `ASTRA_A_KEY`、`ASTRA_B_KEY`、`SOL_KEY`：三个上游渠道密钥。
 - `ASTRA_A_MODEL` / `ASTRA_A_API_BASE`、`ASTRA_B_MODEL` / `ASTRA_B_API_BASE`、`SOL_MODEL` / `SOL_API_BASE`：真实供应商模型标识及 API 地址，不能保留模板中的占位值。OpenAI 兼容上游模型标识一般采用 `openai/<真实模型名>`。
 - `TARGET_REPO_PATH=/srv/target-repo` 和 `WORKTREE_BASE_PATH=/srv/ai-dev-factory/worktrees`：建议使用绝对路径。
+- `INBOX_FILE_PATH=/var/lib/ai-factory/state/INBOX.md`：必须位于目标仓库之外。Bot 自动创建父目录，不再改写目标仓库中的 INBOX；该目录也保存 Astra-A 冷却记录。
+- `AUTO_MERGE_TO_DEV=true`：普通任务通过测试及明确红队批准后尝试快进合入 `dev` 并清理 worktree；设为 `false` 时只交付独立分支。
+- `ASTRA_A_COOLDOWN_SECONDS=1800`：必须是正整数，三次可重试失败后的冷却秒数。
+- `DAILY_REVIEW_FALLBACK_TO_ASTRA_B=true`：允许终审在 Astra-A 耗尽重试或仍在冷却时，经本地网关交由 Astra-B 完成；永不回退到 Sol。
 - `LITELLM_BASE_URL=http://127.0.0.1:4000/v1`：与网关监听地址一致。
-- `LITELLM_API_KEY`：本地网关专用密钥，生产环境必须将示例 `sk-local-factory` 替换为独立随机密钥。网关 `master_key`、CLI 的 `OPENAI_API_KEY` 和午间终审鉴权使用同一值；CLI 环境会移除上游密钥，不再把供应商密钥作为客户端鉴权。
+- `LITELLM_API_KEY`：本地网关专用密钥，生产环境必须将示例 `sk-local-factory` 替换为独立随机密钥。网关 `master_key`、CLI 的 `OPENAI_API_KEY`、赛马裁判及终审回退到 Astra-B 的鉴权使用同一值；CLI 环境会移除上游密钥。终审直连 Astra-A 时单独使用 `ASTRA_A_KEY`，不会把它发给本地网关。
 - `CODEX_WIRE_API=chat`：CLI 的 wire API，严格只接受 `chat` 或 `responses`；根据安装的 Codex 版本及网关支持的协议选择。
 - `PREVIEW_URL`：交付通知展示的预览链接；无预览部署时可留空。系统不会自动部署预览站点。
 
 4 核 12 GB 服务器默认使用 `LOCAL_TEST_CONCURRENCY=2`，小内存服务器可覆盖为 `1`。渠道默认并发为 `ASTRA_A_CONCURRENCY=1`、`ASTRA_B_CONCURRENCY=2`、`SOL_CONCURRENCY=3`。
 
 `.env` 同时供 pydantic-settings 和 systemd `EnvironmentFile` 使用：采用一行一个 `KEY=value`，不加 `export`，不使用 `$HOME`、`${VAR}`、`~` 或 shell 命令替换；复杂值用引号包裹。环境变量优先于 `.env`，相对路径以进程工作目录为准。不要 `source .env`，也不要把配置值写入命令行参数。
+
+首次部署或升级先准备独立状态目录，保持主服务和 cron 的服务账户可写：
+
+```bash
+sudo install -d -m 700 -o ai-factory -g ai-factory /var/lib/ai-factory/state
+```
+
+已有目标仓库根目录中的 INBOX 是历史资料；迁移前暂停服务，备份并将需要保留的记录追加到新路径，再按项目流程提交/整理旧文件。程序不会删除或自动搬运旧 INBOX。
 
 下面的检查只验证应用字段，不输出密钥；上游模型名和连通性需要后续验证：
 
@@ -188,17 +202,19 @@ systemd 使用自己的 PATH，模板已包含 Codex 的安装目录。SIGINT/SI
 
 1. 使用白名单中的账号打开机器人并先发送 `/start` 建立私聊；当前没有 `/start` 业务回复，随后发送 `/status` 检查状态。
 2. 确认能看到 `TASKS.md`、渠道活跃数和最近三条提交。非白名单账号发送消息应无回复、无入队。
-3. 发送一个小需求，例如“根据 SPEC.md 补充输入边界校验及回归测试”。应收到“已入队（当前排队数：X）”和待确认方案，目标仓库 `INBOX.md` 应有带时间戳的记录。
-4. 回复“同意”或“确认”。服务从 `dev` 创建独立 worktree，执行 `astra-b` 实现、测试、提交与 `sol` 红队；通过后推送分支、提交和预览链接。
+3. 发送一个小需求，例如“根据 SPEC.md 补充输入边界校验及回归测试”。应收到“已入队（当前排队数：X）”和待确认方案，`INBOX_FILE_PATH` 应有带时间戳的记录，目标仓库工作区保持原状。
+4. 回复“同意”或“确认”。服务从 `dev` 创建独立 worktree，执行 `astra-b` 实现、测试、提交与 `sol` 红队；通过后默认快进合入 `dev`、清理 worktree，并推送提交和预览链接。若 `dev` 已变化或工作区不干净，保留独立分支/worktree，通知中说明未合并原因。
 5. 用 `/pause` 验证暂停取新任务、`/resume` 验证恢复。确需终止当前任务时使用 `/stop`；它会停止 CLI/测试并保持暂停，后续队列保留。
 
-普通交付保留在独立分支，不会自动合入 `dev`。将已验收的成果整合到 `dev` 后，午间终审才会处理它。机器人写入的 `INBOX.md` 不会自动提交；整合前应处理好工作区修改。
+发送 `[RACE] 你的需求`（前缀不区分大小写）进入“双路赛马模式”。方案确认后固定启动两个独立的 Astra-B 候选；候选分别通过测试与 Sol 红队后，由 Astra-B 经本地网关进行一次 Chat Completions Diff 裁判，结构化返回胜出 `task_id` 和理由，随后快进合入 `dev` 并推送结果。裁判请求不重试；无效 JSON、未知候选、空理由或调用失败都不合并。若只有一个候选通过门禁，裁判会看到该唯一候选；全部失败则直接阻塞。
 
-## 每天 12:30 的午间终审
+`AUTO_MERGE_TO_DEV` 控制普通任务，显式 `[RACE]` 方案包含胜出者合入 `dev`。赛马仍受 Astra-B 的 5 秒错峰和并发/动态降档约束。普通合并和赛马合并均保留分支历史，不覆盖变化后的 `dev`，不自动 push 远端；需重新验证后再处理合并失败的候选。
+
+## 上海时间每日三个终审窗口
 
 参考 `deploy/crontab.example`，使用 `sudo crontab -u ai-factory -e` 将其中配置合并到服务用户的 crontab，保留已有任务。示例是用户级 crontab，不带用户名字段，采用 `flock` 防止重叠执行，日志写到 `/srv/ai-dev-factory/daily_review.log`。
 
-确认 cron 服务已启动，例如 Debian/Ubuntu 使用 `sudo systemctl enable --now cron`。示例时区为 `America/New_York`；`CRON_TZ` 需要 cron 实现支持。不支持时按系统/cron 守护进程时区调度，应核对 `timedatectl` 和服务器时区。仅给命令设置 `TZ` 并不会改变不支持 `CRON_TZ` 的 cron 调度时间。
+确认 cron 服务已启动，例如 Debian/Ubuntu 使用 `sudo systemctl enable --now cron`。示例使用 `CRON_TZ=Asia/Shanghai` 和 `30 12,16,21 * * *`，在每天 12:30、16:30、21:30 检查未合并提交；`CRON_TZ` 需要 cron 实现支持。不支持时按系统/cron 守护进程时区调度，应核对 `timedatectl` 和服务器时区。仅给命令设置 `TZ` 并不会改变不支持 `CRON_TZ` 的 cron 调度时间。
 
 手动执行也会在获批后合并，请在准备好验收条件后运行：
 
@@ -207,11 +223,15 @@ sudo -u ai-factory -H sh -c \
   'cd /srv/ai-dev-factory && .venv/bin/python -m orchestrator.daily_review'
 ```
 
-脚本只读取本地 `main` / `dev`，不自动 fetch/push。过去 24 小时有未合入的 `dev` 提交时，向 `astra-a` 提交完整 `main..dev` Diff，以及两条分支已提交的 SPEC。24 小时窗口用于判断新活动，完整 Diff 用于覆盖更早的待合并变更。
+脚本只读取本地 `main` / `dev`，不自动 fetch/push。每个窗口先检查全部 `main..dev` 未合并提交（不再限定过去 24 小时，避免停机漏审）。没有未合并提交时只写日志，不访问模型、不推送 Telegram；三个窗口不是渠道探活。
+
+有待审提交时，用 `httpx` 直接请求 `ASTRA_A_API_BASE` + `/v1/chat/completions`，鉴权用 `ASTRA_A_KEY`，模型名取 `ASTRA_A_MODEL`（去除 LiteLLM 的 `openai/` 前缀）。API base 可配置为服务根地址、`/v1` 或完整 Chat Completions 地址；无需在终审直连请求中使用代理路由名。请求包含完整 Diff 与两条分支已提交的 SPEC。
+
+直连请求遵守共享的 `20 / 60` 秒重试与 30 分钟冷却策略。Astra-A 不可用且配置允许时，本次终审回退到同级 Astra-B，地址为本地网关、鉴权为 `LITELLM_API_KEY`、模型为 `astra-b`。回退结果在报告中明确标注；绝不把审查拒绝或无效输出当作不可用并换模型求批准。
 
 仅接受明确的布尔 `approved=true` 和非空摘要。通过后复核两个 SHA、要求 `main` 工作区干净并以 `--ff-only` 合入获批快照；分支变化、分叉、无效输出、缺失 SPEC 或超大输入都会停止合并。`main` 未检出时使用临时 worktree，不切换正在开发的 `dev` 工作区。
 
-通过、打回、无新提交和异常均推送 Telegram；通知失败不回滚已完成的合并，错误中保留合并状态。终审不会执行项目测试，`dev` 变更仍须事先通过测试和红队门禁。应定期轮转终审日志，避免长期追加占满磁盘；服务日志由 journald 管理。
+实际审查通过合并、打回和异常失败才推送 Telegram，无新提交静默跳过；通知失败不回滚已完成的合并，错误中保留合并状态。终审不会执行项目测试，`dev` 变更仍须事先通过测试和红队门禁。应定期轮转终审日志，避免长期追加占满磁盘；服务日志由 journald 管理。
 
 ## 小内存服务器：1.5 核 / 4 GB
 
@@ -243,7 +263,7 @@ Swap 用来缓冲内存峰值，不能替代物理内存或提高测试速度。
 - `Scheduler.enqueue(QueuedTask(...))` / `serve(handler)` 提供单消费者 FIFO 队列。`pause()` 不打断当前任务，`stop_current()` 停止当前任务并暂停。
 - `run_task(worktree, prompt, test_command)` 要求干净且归本管理器所有的 worktree。连续三次测试失败将保存补丁/日志，执行 `git reset --mixed HEAD` 和 `git checkout -- .`，回调告警并熔断；未跟踪文件保留，不执行 `git clean`。
 - 默认红队使用独立 `sol` CLI 和结构化批准结果；退出码 0 不代表批准，审查后修改了候选内容也不能交付。`red_team_hook` 可替换审查器，在 `sol` 渠道调度内执行，不占本地测试锁；需要本地测试时可调用 `run_tests()`，不要重复获取 `sol` 渠道锁。
-- `run_race(task_id, prompt, test_command, select)` 默认用 `("astra-b", "astra-b")` 运行两个独立候选，共享该渠道的并发和错峰限制；在 Astra-A 可用时可显式传入 `channels=("astra-a", "astra-b")`。由异步 `select` 根据通过门禁候选的完整 Diff 返回任务 ID，再尝试安全快进合并。默认 Telegram 消费者不解析 `[RACE]` 前缀，赛马框架需显式接入。
+- `run_race(task_id, prompt, test_command, select)` 默认用 `("astra-b", "astra-b")` 运行两个独立候选；Telegram `[RACE]` 已接入，并固定两个 B 渠道。通过测试和红队门禁后由单次结构化 Diff 裁判选择候选，尝试安全快进合并。
 - `send_milestone()` 接收文本、`Milestone` 或 `Alert`，支持方案待确认、单任务交付、三轮熔断告警、午间终审报告。消息分片、去重后仅向白名单推送。
 
 当前的队列、待确认回调和熔断计数存于内存；systemd 重启不会恢复执行状态，也不会自动重放 `INBOX.md`。重启后先查看 `/status`、INBOX 与 worktree，确认未完成需求再重新入队，避免重复执行。失败现场和历史分支不会被自动覆盖或删除。
@@ -261,7 +281,7 @@ systemd-analyze verify deploy/litellm.service deploy/ai-factory.service
 
 测试使用 Mock 网络、可控时钟、临时文件和临时 Git 仓库/本地子进程，不调用真实 Telegram 或模型服务。安装器测试使用模拟解释器，不安装系统服务。部署时仍需完成前述真实网关与 Telegram 验证。
 
-升级到本次生产配置时，在已有 `.env` 中显式补充 `LITELLM_API_KEY` 和 `CODEX_WIRE_API`，并按服务器资源设置 `LOCAL_TEST_CONCURRENCY=2`；安装器不会覆盖已有 `.env`。Python 的默认网关 Key 不会自动导出给 LiteLLM 进程。
+升级到本次生产配置时，在已有 `.env` 中补齐 `INBOX_FILE_PATH`、`AUTO_MERGE_TO_DEV`、`ASTRA_A_COOLDOWN_SECONDS`、`DAILY_REVIEW_FALLBACK_TO_ASTRA_B`、`ASTRA_A_API_BASE` / `ASTRA_A_MODEL`、`LITELLM_API_KEY` 和 `CODEX_WIRE_API`，确认独立状态目录可写并更新 cron 的时区及三个时间窗口，按服务器资源设置 `LOCAL_TEST_CONCURRENCY=2`；安装器不会覆盖已有 `.env`。Python 的默认网关 Key 不会自动导出给 LiteLLM 进程。
 
 修改 `.env` 后执行 `sudo systemctl restart litellm.service ai-factory.service`，让 systemd 重新读取环境。升级应用前先暂停任务、查看状态并停止主服务；检查待确认方案和未完成 worktree 后再更新依赖、运行测试、启动服务。
 

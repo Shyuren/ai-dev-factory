@@ -1,13 +1,13 @@
-"""每日 12:30 由 cron 调用：python -m orchestrator.daily_review。
+"""每日三个终审窗口由 cron 调用：python -m orchestrator.daily_review。
 
-过去 24 小时的提交用于筛选，实际审查完整 main..dev Diff；只合并获批快照。
+仅存在未合并提交时审查完整 main..dev Diff；不是渠道探活。
 """
 
 from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import json
 import logging
 from pathlib import Path
@@ -18,6 +18,7 @@ import httpx
 from .bot import Milestone, MilestoneKind, format_milestone, message_chunks, redact_secrets
 from .config import Settings
 from .scheduler import Scheduler
+from .astra_policy import AstraAUnavailable
 
 logger = logging.getLogger(__name__)
 
@@ -71,12 +72,26 @@ class DailyReviewer:
             "required": ["approved", "summary"], "additionalProperties": False,
         }
 
-        async def request():
+        async def request(channel: str):
+            if channel == "astra-a":
+                if self.config.astra_a_api_base is None or not self.config.astra_a_model.strip():
+                    raise ValueError("直连终审需要 ASTRA_A_API_BASE 和 ASTRA_A_MODEL")
+                base = str(self.config.astra_a_api_base).rstrip("/")
+                # 配置可以是服务根地址、/v1，或完整的 Chat Completions 地址。
+                if base.endswith("/chat/completions"):
+                    url = base
+                else:
+                    url = base + ("" if base.endswith("/v1") else "/v1") + "/chat/completions"
+                key = self.config.astra_a_key
+                model = self.config.astra_a_model.removeprefix("openai/")
+            else:
+                url = str(self.config.litellm_base_url).rstrip("/") + "/chat/completions"
+                key, model = self.config.litellm_api_key, "astra-b"
             response = await self.client.post(
-                str(self.config.litellm_base_url).rstrip("/") + "/chat/completions",
-                headers={"Authorization": f"Bearer {self.config.litellm_api_key.get_secret_value()}"},
+                url, timeout=180.0,
+                headers={"Authorization": f"Bearer {key.get_secret_value()}"},
                 json={
-                    "model": "astra-a",
+                    "model": model,
                     "messages": [
                         {"role": "system", "content": (
                             "你是独立的架构与安全终审员。对照 main 的已批准 SPEC 和 dev 的 SPEC，"
@@ -96,14 +111,21 @@ class DailyReviewer:
             response.raise_for_status()
             return response
 
-        # 独立 cron 进程仍复用渠道退避规则；跨进程限流由网关负责。
-        response = await self.scheduler.dispatch("astra-a", request)
+        fallback = False
+        try:
+            response = await self.scheduler.dispatch("astra-a", lambda: request("astra-a"))
+        except AstraAUnavailable:
+            if not self.config.daily_review_fallback_to_astra_b:
+                raise
+            # 只在 A 不可用/冷却时同级回退；审查打回或无效 JSON 不得改判。
+            fallback = True
+            response = await self.scheduler.dispatch("astra-b", lambda: request("astra-b"))
         content = response.json()["choices"][0]["message"]["content"]
         data = json.loads(content)
         if (not isinstance(data, dict) or type(data.get("approved")) is not bool
                 or not isinstance(data.get("summary"), str) or not data["summary"].strip()):
             raise ValueError("终审结果缺少明确布尔批准值或有效摘要")
-        return data["approved"], data["summary"]
+        return data["approved"], ("[astra-b 同级回退终审] " if fallback else "[astra-a 直连终审] ") + data["summary"]
 
     async def _merge_snapshot(self, main: str, dev: str) -> str:
         listing = (await self.git("worktree", "list", "--porcelain")).stdout
@@ -159,11 +181,10 @@ class DailyReviewer:
             main = (await self.git("rev-parse", "--verify", "refs/heads/main^{commit}")).stdout.strip()
             dev = (await self.git("rev-parse", "--verify", "refs/heads/dev^{commit}")).stdout.strip()
             recent = (await self.git(
-                "log", f"--since={(now - timedelta(hours=24)).isoformat()}",
-                f"--until={now.isoformat()}", "--format=%H %s", f"{main}..{dev}", "--",
+                "log", "--format=%H %s", f"{main}..{dev}", "--",
             )).stdout
             if main == dev or not recent.strip():
-                report = ReviewReport("skipped", "dev 没有过去 24 小时内尚未合入 main 的提交。", main, dev)
+                report = ReviewReport("skipped", "dev 没有尚未合入 main 的提交。", main, dev)
             else:
                 ancestry = await self.git("merge-base", "--is-ancestor", main, dev, check=False)
                 if ancestry.returncode:
@@ -173,7 +194,7 @@ class DailyReviewer:
                 main_spec = await self.git("show", f"{main}:SPEC.md", check=False)
                 if not spec.strip():
                     raise ValueError("dev 的 SPEC.md 为空")
-                payload = {"main_commit": main, "dev_commit": dev, "recent_commits_24h": recent,
+                payload = {"main_commit": main, "dev_commit": dev, "unmerged_commits": recent, "review_time": now.isoformat(),
                            "approved_main_spec": main_spec.stdout if main_spec.returncode == 0 else "main 尚无 SPEC.md",
                            "dev_spec": spec, "full_diff": diff}
                 if sum(len(value) for value in payload.values()) > 250_000:
@@ -186,6 +207,9 @@ class DailyReviewer:
                     report = ReviewReport("rejected", summary, main, dev)
         except Exception as exc:
             report = ReviewReport("error", redact_secrets(f"{type(exc).__name__}: {exc}", self.config), main, dev)
+        if report.status == "skipped":
+            logger.info("终审静默跳过：%s", report.summary)
+            return report
         try:
             await send_report(self.config, self.client, report.render(self.config))
         except Exception as exc:
@@ -201,7 +225,8 @@ async def run_daily_review(config: Settings | None = None) -> ReviewReport:
 
 
 def main() -> None:
-    logging.basicConfig(level=logging.WARNING)
+    logging.basicConfig(level=logging.INFO)
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     report = asyncio.run(run_daily_review())
     print(f"{report.status}: {report.summary}")
     if report.status == "error":

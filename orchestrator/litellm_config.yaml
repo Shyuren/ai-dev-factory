@@ -21,10 +21,7 @@ model_list:
       max_parallel_requests: 3
 
 router_settings:
-  num_retries: 4
-  retry_after: 15
-  retry_policy:
-    RateLimitErrorRetries: 4
+  num_retries: 0
   # 限流后仅在原模型路由内重试；禁止 astra-b 自动降级到 sol。
   fallbacks: []
   context_window_fallbacks: []
@@ -32,3 +29,8 @@ router_settings:
 
 general_settings:
   master_key: os.environ/LITELLM_API_KEY
+  background_health_checks: false
+
+# 禁止代理底层重试和后台健康请求；由应用控制有意义请求的重试预算。
+litellm_settings:
+  num_retries: 0

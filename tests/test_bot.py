@@ -17,7 +17,7 @@ from orchestrator.bot import (
 )
 from orchestrator.main import process_request, run
 from orchestrator.scheduler import (
-    Alert, ProcessResult, QueuedTask, Scheduler, TaskResult, Worktree,
+    Alert, ProcessResult, QueuedTask, Scheduler, TaskResult, Worktree, ReviewResult, RaceCandidate,
 )
 
 
@@ -75,7 +75,7 @@ async def test_unknown_user_silently_ignored(bot, scheduler, remote_config, hand
     scheduler.worktrees.git.assert_not_awaited()
     for operation in (scheduler.enqueue, scheduler.pause, scheduler.resume, scheduler.stop_current):
         operation.assert_not_awaited()
-    assert not (remote_config.target_repo_path / "INBOX.md").exists()
+    assert not (remote_config.inbox_file_path).exists()
 
 
 async def test_global_guard_covers_all_updates(bot):
@@ -90,7 +90,8 @@ async def test_global_guard_covers_all_updates(bot):
 
 
 async def test_text_appends_timestamped_inbox_and_reports_queue_count(bot, scheduler, remote_config):
-    path = remote_config.target_repo_path / "INBOX.md"
+    path = remote_config.inbox_file_path
+    path.parent.mkdir(parents=True)
     path.write_text("# 现有收件箱\n", encoding="utf-8")
     scheduler.stop_current = AsyncMock()
     first, second = update(text="第一项\n保留多行"), update(text="第二项")
@@ -110,7 +111,7 @@ async def test_text_appends_timestamped_inbox_and_reports_queue_count(bot, sched
 
 async def test_concurrent_messages_do_not_overwrite_inbox(bot, remote_config, scheduler):
     await asyncio.gather(*(bot.on_text(update(text=f"item-{i}"), Mock()) for i in range(12)))
-    content = (remote_config.target_repo_path / "INBOX.md").read_text()
+    content = (remote_config.inbox_file_path).read_text()
     assert sum(line.startswith("> item-") for line in content.splitlines()) == 12
     assert scheduler.pending_count == 12
 
@@ -137,7 +138,7 @@ async def test_confirmation_releases_pending_callback_once(bot, scheduler, remot
     await bot.on_text(again, Mock())
     assert "没有等待确认" in again.effective_message.reply_text.call_args.args[0]
     assert scheduler.pending_count == 0
-    assert not (remote_config.target_repo_path / "INBOX.md").exists()
+    assert not (remote_config.inbox_file_path).exists()
 
 
 async def test_waiting_approval_is_cleared_on_cancel(bot):
@@ -306,7 +307,9 @@ async def test_request_pipeline_waits_for_approval_before_worktree(bot, schedule
     bot.wait_for_approval = AsyncMock(side_effect=approve)
     wt = Worktree("task", remote_config.worktree_base_path / "task", "ai/task", "base")
     scheduler.worktrees.create = AsyncMock(return_value=wt)
-    scheduler.run_task = AsyncMock(return_value=TaskResult("task", wt, "commit", ProcessResult(0)))
+    scheduler.worktrees.merge = AsyncMock()
+    scheduler.worktrees.cleanup = AsyncMock()
+    scheduler.run_task = AsyncMock(return_value=TaskResult("task", wt, "commit", ProcessResult(0), ReviewResult(True, "approved")))
     bot.send_milestone = AsyncMock()
     job = asyncio.create_task(process_request(QueuedTask("task", "需求", 101), scheduler, bot, ["pytest"]))
     await settle()
@@ -406,7 +409,9 @@ async def test_signal_shutdown_cancels_waiting_plan(remote_config, scheduler, bo
 async def test_confirmation_unblocks_queue_pipeline(bot, scheduler, remote_config):
     wt = Worktree("approved", remote_config.worktree_base_path / "approved", "ai/approved", "base")
     scheduler.worktrees.create = AsyncMock(return_value=wt)
-    scheduler.run_task = AsyncMock(return_value=TaskResult("approved", wt, "abc", ProcessResult(0)))
+    scheduler.worktrees.merge = AsyncMock()
+    scheduler.worktrees.cleanup = AsyncMock()
+    scheduler.run_task = AsyncMock(return_value=TaskResult("approved", wt, "abc", ProcessResult(0), ReviewResult(True, "approved")))
     job = asyncio.create_task(process_request(QueuedTask("approved", "需求", 101), scheduler, bot, ["pytest"]))
     await settle()
     scheduler.run_task.assert_not_awaited()
@@ -415,3 +420,167 @@ async def test_confirmation_unblocks_queue_pipeline(bot, scheduler, remote_confi
     scheduler.run_task.assert_awaited_once()
     assert bot._pending_approval is None
     assert "单任务交付" in bot.application.bot.send_message.call_args.kwargs["text"]
+
+
+async def test_inbox_outside_repository_creates_parents_and_leaves_repo_clean(bot, remote_config):
+    target_inbox = remote_config.target_repo_path / "INBOX.md"
+    target_inbox.write_text("existing repository template")
+    assert not remote_config.inbox_file_path.parent.exists()
+    await bot.on_text(update(text="new requirement"), Mock())
+    assert "new requirement" in remote_config.inbox_file_path.read_text()
+    assert target_inbox.read_text() == "existing repository template"
+    assert remote_config.inbox_file_path.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize("prefix", ["[RACE]", "[race]", "[RaCe]"])
+async def test_race_prefix_enqueues_mode_and_clean_prompt(bot, scheduler, remote_config, prefix):
+    await bot.on_text(update(text=f"{prefix}  实现搜索"), Mock())
+    request = scheduler._queue[0]
+    assert request.race is True
+    assert request.prompt == "实现搜索"
+    assert prefix in remote_config.inbox_file_path.read_text()
+    assert not (remote_config.target_repo_path / "INBOX.md").exists()
+
+
+async def test_empty_race_request_is_not_enqueued(bot, scheduler, remote_config):
+    incoming = update(text="[race]  ")
+    await bot.on_text(incoming, Mock())
+    assert scheduler.pending_count == 0
+    assert "填写需求" in incoming.effective_message.reply_text.call_args.args[0]
+    assert not remote_config.inbox_file_path.exists()
+
+
+async def test_race_marker_inside_text_is_ordinary_request(bot, scheduler):
+    await bot.on_text(update(text="解释 [RACE] 模式"), Mock())
+    assert scheduler._queue[0].race is False
+
+
+@pytest.mark.parametrize("auto_merge, merge_error", [(True, None), (False, None), (True, "dev 已改变"), (True, "无法快进合并")])
+async def test_ordinary_task_auto_merge_or_preserve_branch(bot, scheduler, remote_config, auto_merge, merge_error):
+    remote_config.auto_merge_to_dev = auto_merge
+    bot.wait_for_approval = AsyncMock()
+    bot.send_milestone = AsyncMock()
+    wt = Worktree("ordinary", remote_config.worktree_base_path / "ordinary", "ai/ordinary", "base")
+    scheduler.worktrees.create = AsyncMock(return_value=wt)
+    scheduler.worktrees.merge = AsyncMock(side_effect=RuntimeError(merge_error) if merge_error else None)
+    scheduler.worktrees.cleanup = AsyncMock()
+    scheduler.run_task = AsyncMock(return_value=TaskResult("ordinary", wt, "commit", ProcessResult(0), ReviewResult(True, "ok")))
+    await process_request(QueuedTask("ordinary", "implement", 101), scheduler, bot, ["pytest"])
+    text = bot.send_milestone.call_args.args[0].text
+    if auto_merge:
+        scheduler.worktrees.merge.assert_awaited_once_with(wt, "commit")
+        if merge_error:
+            assert merge_error in text and "已保留" in text
+            scheduler.worktrees.cleanup.assert_not_awaited()
+        else:
+            assert "已快进合入 dev" in text
+            scheduler.worktrees.cleanup.assert_awaited_once_with(wt)
+    else:
+        scheduler.worktrees.merge.assert_not_awaited()
+        scheduler.worktrees.cleanup.assert_not_awaited()
+        assert "false" in text
+
+
+async def test_failed_review_cannot_auto_merge(bot, scheduler, remote_config):
+    from orchestrator.scheduler import ReviewRejected
+    bot.wait_for_approval = AsyncMock()
+    wt = Worktree("rejected", remote_config.worktree_base_path / "rejected", "ai/rejected", "base")
+    scheduler.worktrees.create = AsyncMock(return_value=wt)
+    scheduler.worktrees.merge = AsyncMock()
+    scheduler.run_task = AsyncMock(return_value=TaskResult("rejected", wt, "commit", ProcessResult(0), ReviewResult(False, "unsafe")))
+    with pytest.raises(ReviewRejected):
+        await process_request(QueuedTask("rejected", "implement", 101), scheduler, bot, ["pytest"])
+    scheduler.worktrees.merge.assert_not_awaited()
+
+
+async def test_telegram_race_confirmation_routes_two_b_and_reports_reason(bot, scheduler, remote_config, monkeypatch):
+    from orchestrator import main
+    wt = Worktree("race-r1", remote_config.worktree_base_path / "race-r1", "ai/race-r1", "base")
+    winner = TaskResult("race-r1", wt, "winning-commit", ProcessResult(0), ReviewResult(True, "ok"))
+    candidates = (RaceCandidate(winner, "diff"),)
+    judge = AsyncMock(return_value=(winner.task_id, "实现更简单，边界处理完整"))
+    monkeypatch.setattr(main, "judge_race", judge)
+
+    async def race(task_id, prompt, command, select, *, channels):
+        assert channels == ("astra-b", "astra-b")
+        assert prompt == "需求"
+        assert await select(candidates) == winner.task_id
+        return winner
+
+    scheduler.run_race = AsyncMock(side_effect=race)
+    scheduler.worktrees.create = AsyncMock()
+    await bot.on_text(update(text="[rAcE]需求"), Mock())
+    request = scheduler._queue.popleft()
+    job = asyncio.create_task(process_request(request, scheduler, bot, ["pytest"]))
+    await settle()
+    scheduler.run_race.assert_not_awaited()
+    plan = bot.application.bot.send_message.call_args.kwargs["text"]
+    assert "双路赛马模式" in plan
+    await bot.on_text(update(text="确认"), Mock())
+    await asyncio.wait_for(job, 1)
+    scheduler.run_race.assert_awaited_once()
+    scheduler.worktrees.create.assert_not_awaited()
+    message = bot.application.bot.send_message.call_args.kwargs["text"]
+    assert "race-r1" in message and "实现更简单" in message and "已快进合入 dev" in message
+
+
+async def test_race_failure_reports_preserved_candidates(bot, scheduler):
+    bot.wait_for_approval = AsyncMock()
+    bot.send_milestone = AsyncMock()
+    scheduler.run_race = AsyncMock(side_effect=RuntimeError("dev 已改变"))
+    await process_request(QueuedTask("race", "requirements", 101, race=True), scheduler, bot, ["pytest"])
+    text = bot.send_milestone.call_args.args[0]
+    assert "dev 已改变" in text and "保留" in text
+
+
+def candidate_pair(remote_config):
+    return tuple(RaceCandidate(TaskResult(
+        f"race-r{i}", Worktree(f"race-r{i}", remote_config.worktree_base_path / f"race-r{i}", f"ai/race-r{i}", "base"),
+        f"commit-{i}", ProcessResult(0), ReviewResult(True, "red-team passed")), f"diff-{i}") for i in (1, 2))
+
+
+@pytest.mark.parametrize("verdict", [
+    {"task_id": "race-r2", "reason": "更安全"},
+    {"task_id": "foreign", "reason": "invalid"},
+    {"task_id": "race-r1", "reason": ""},
+    {"task_id": 1, "reason": "invalid"},
+    [],
+])
+async def test_race_judge_single_gateway_request_and_json_validation(scheduler, remote_config, monkeypatch, verdict):
+    import json
+    from orchestrator import main
+    from orchestrator.main import judge_race
+    client = Mock()
+    client.post = AsyncMock(return_value=httpx.Response(200,
+        request=httpx.Request("POST", "http://localhost/v1/chat/completions"),
+        json={"choices": [{"message": {"content": json.dumps(verdict)}}]}))
+    context = AsyncMock()
+    context.__aenter__.return_value = client
+    monkeypatch.setattr(main.httpx, "AsyncClient", Mock(return_value=context))
+    if isinstance(verdict, dict) and verdict.get("task_id") == "race-r2":
+        assert await judge_race(scheduler, candidate_pair(remote_config)) == ("race-r2", "更安全")
+    else:
+        with pytest.raises(ValueError):
+            await judge_race(scheduler, candidate_pair(remote_config))
+    client.post.assert_awaited_once()
+    args = client.post.call_args
+    assert args.args[0] == "http://127.0.0.1:4000/v1/chat/completions"
+    assert args.kwargs["headers"]["Authorization"] == f"Bearer {remote_config.litellm_api_key.get_secret_value()}"
+    body = args.kwargs["json"]
+    assert body["model"] == "astra-b" and body["response_format"]["type"] == "json_schema"
+    assert all(f"diff-{i}" in body["messages"][1]["content"] for i in (1, 2))
+    assert scheduler.channels["astra-a"].last_dispatch is None
+    assert scheduler.channels["sol"].last_dispatch is None
+
+
+async def test_race_judge_429_never_retries(scheduler, remote_config, monkeypatch):
+    from orchestrator import main
+    client = Mock()
+    client.post = AsyncMock(return_value=httpx.Response(429, request=httpx.Request("POST", "http://localhost")))
+    context = AsyncMock()
+    context.__aenter__.return_value = client
+    monkeypatch.setattr(main.httpx, "AsyncClient", Mock(return_value=context))
+    with pytest.raises(httpx.HTTPStatusError):
+        await main.judge_race(scheduler, candidate_pair(remote_config))
+    client.post.assert_awaited_once()
+    assert scheduler.channels["astra-b"].limit == 1

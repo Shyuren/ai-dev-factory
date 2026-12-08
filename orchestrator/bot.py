@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 import logging
+import os
 from typing import Awaitable, Callable
 from uuid import uuid4
 
@@ -132,7 +133,12 @@ class TelegramBot:
                 await callback()
                 await self._reply(update, "方案已确认，已放行。")
             return
-        request = QueuedTask(f"tg-{uuid4().hex[:16]}", text, update.effective_user.id)
+        race = text.lstrip().upper().startswith("[RACE]")
+        prompt = text.lstrip()[6:].strip() if race else text
+        if not prompt.strip():
+            await self._reply(update, "请在 [RACE] 后填写需求内容。")
+            return
+        request = QueuedTask(f"tg-{uuid4().hex[:16]}", prompt, update.effective_user.id, race=race)
         timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
         entry = f"\n## {timestamp} | {request.task_id} | 用户 {request.user_id}\n\n"
         entry += "\n".join(f"> {line}" for line in text.splitlines()) + "\n"
@@ -142,9 +148,12 @@ class TelegramBot:
         await self._reply(update, f"已入队（当前排队数：{count}）")
 
     def _append_inbox(self, entry: str) -> None:
-        # 目标目录必须已存在，配置错误时不悄悄创建一个假仓库。
-        path = self.config.target_repo_path / "INBOX.md"
-        with path.open("a", encoding="utf-8") as stream:
+        path = self.config.inbox_file_path
+        if path.resolve().is_relative_to(self.config.target_repo_path.resolve()):
+            raise ValueError("INBOX_FILE_PATH 必须在目标仓库之外")
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as stream:
             stream.write(entry)
 
     async def status(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Annotated, Any
 
-from pydantic import Field, HttpUrl, PositiveInt, SecretStr, field_validator
+from pydantic import Field, HttpUrl, PositiveInt, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
@@ -31,6 +31,12 @@ class Settings(BaseSettings):
     litellm_base_url: HttpUrl = HttpUrl("http://127.0.0.1:4000/v1")
     litellm_api_key: SecretStr = SecretStr("sk-local-factory")
     codex_wire_api: str = "chat"
+    astra_a_api_base: HttpUrl | None = None
+    astra_a_model: str = ""
+    astra_a_cooldown_seconds: int = Field(default=1800, gt=0)
+    daily_review_fallback_to_astra_b: bool = True
+    inbox_file_path: Path = Path("/var/lib/ai-factory/state/INBOX.md")
+    auto_merge_to_dev: bool = True
     target_repo_path: Path
     worktree_base_path: Path = Path("worktrees")
     preview_url: HttpUrl | None = None
@@ -80,7 +86,7 @@ class Settings(BaseSettings):
             parsed.append(user_id)
         return parsed
 
-    @field_validator("target_repo_path", "worktree_base_path", mode="before")
+    @field_validator("target_repo_path", "worktree_base_path", "inbox_file_path", mode="before")
     @classmethod
     def validate_path(cls, value: Any) -> Any:
         if isinstance(value, str):
@@ -93,3 +99,10 @@ class Settings(BaseSettings):
     @classmethod
     def parse_optional_url(cls, value: Any) -> Any:
         return None if isinstance(value, str) and not value.strip() else value
+
+
+    @model_validator(mode="after")
+    def validate_inbox_location(self) -> Settings:
+        if self.inbox_file_path.resolve().is_relative_to(self.target_repo_path.resolve()):
+            raise ValueError("INBOX_FILE_PATH 必须在 TARGET_REPO_PATH 之外")
+        return self
