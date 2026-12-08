@@ -1,0 +1,31 @@
+# 网关必须在自己的进程环境中获得 os.environ/* 变量。
+# .env 加载到 Settings 不会自动导出变量给网关进程。
+model_list:
+  - model_name: astra-a
+    litellm_params:
+      model: os.environ/ASTRA_A_MODEL
+      api_base: os.environ/ASTRA_A_API_BASE
+      api_key: os.environ/ASTRA_A_KEY
+      max_parallel_requests: 1
+  - model_name: astra-b
+    litellm_params:
+      model: os.environ/ASTRA_B_MODEL
+      api_base: os.environ/ASTRA_B_API_BASE
+      api_key: os.environ/ASTRA_B_KEY
+      max_parallel_requests: 2
+  - model_name: sol
+    litellm_params:
+      model: os.environ/SOL_MODEL
+      api_base: os.environ/SOL_API_BASE
+      api_key: os.environ/SOL_KEY
+      max_parallel_requests: 3
+
+router_settings:
+  num_retries: 4
+  retry_after: 15
+  retry_policy:
+    RateLimitErrorRetries: 4
+  # 限流后仅在原模型路由内重试；禁止 astra-b 自动降级到 sol。
+  fallbacks: []
+  context_window_fallbacks: []
+  content_policy_fallbacks: []

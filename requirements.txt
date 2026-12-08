@@ -1,0 +1,6 @@
+python-telegram-bot>=21.0
+pydantic-settings>=2.9.0,<3
+pyyaml
+httpx
+pytest
+pytest-asyncio
