@@ -1,0 +1,9 @@
+# 用户级 crontab（五个时间字段，不带用户名），使用 sudo crontab -u ai-factory -e 添加。
+# 合并到已有 crontab，不要直接覆盖其他任务。路径与服务模板必须一致。
+# CRON_TZ 需要 cron 实现支持；不支持时按系统/cron 守护进程的时区调度。
+SHELL=/bin/sh
+PATH=/srv/ai-dev-factory/.venv/bin:/var/lib/ai-factory/.local/bin:/usr/local/bin:/usr/bin:/bin
+CRON_TZ=America/New_York
+# .env 由 Python 从 WorkingDirectory 加载；不要在 cron 中 source .env 或写明文密钥。
+# umask 保护日志，flock 防止上一次终审尚未结束时重复启动。
+30 12 * * * cd /srv/ai-dev-factory && (umask 077; /usr/bin/flock -n /srv/ai-dev-factory/.venv/daily-review.lock /srv/ai-dev-factory/.venv/bin/python -m orchestrator.daily_review >> /srv/ai-dev-factory/daily_review.log 2>&1)

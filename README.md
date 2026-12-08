@@ -1,178 +1,273 @@
 # ai-dev-factory
 
-全 AI 自动化开发项目，要求 Python 3.10+。当前已完成第三阶段：配置、LiteLLM 网关配置、核心异步调度器、Telegram 远程交互、服务主入口及独立午间终审脚本。
+Python 3.10+ 的 AI 开发服务：Telegram 远程交互、异步调度、独立 Git worktree、测试与红队门禁，以及每日午间终审。模型在远端运行，服务器负责 CLI、Git、测试和网关转发。
 
-## 本地准备
+## 系统架构与模型分工
+
+```mermaid
+flowchart TD
+    U[Telegram 白名单用户] --> B[Bot：INBOX / 指令 / 方案确认]
+    B --> Q[FIFO 任务队列]
+    Q --> S[调度器：并发 / 错峰 / 退避]
+    S --> W[独立 worktree + codex exec]
+    W --> G[本机 LiteLLM 网关]
+    G --> A[astra-a：终审 / 赛马候选]
+    G --> C[astra-b：核心实现]
+    G --> R[sol：独立红队]
+    W --> T[本地测试锁 + 测试门禁]
+    T --> D[独立分支交付与 Telegram 通知]
+    CR[cron 每天 12:30] --> DR[dev 相对 main 的完整 Diff + SPEC]
+    DR --> G
+    DR --> M[明确批准并复核 SHA 后快进合入 main]
+```
+
+| 路由 | 默认并发 | 职责 |
+| --- | --- | --- |
+| `astra-a` | 1 | 午间架构与安全终审；赛马的默认候选之一 |
+| `astra-b` | 2 | 默认核心实现与修复 |
+| `sol` | 3 | 提交后的独立红队审查；禁止用作核心任务自动降级路由 |
+
+防 429 分两层：
+
+- 调度器为三个渠道分别建立信号量，同渠道相邻派发至少间隔 5 秒。遇到日志中的 429 / `RateLimitError` 或接口限流，仍在原渠道重试，依次等待 `10 / 30 / 90` 秒，各加 `0–10%` 抖动，最多四次尝试；退避期间释放并发名额。
+- `astra-b` 触发 429 且配置并发大于 1 时临时降为 1。已有任务继续完成；连续 600 秒无渠道错误后恢复，新的错误会重置计时。
+- 网关 YAML 的并发上限固定为 `1 / 2 / 3`，配置 `num_retries: 4`、`retry_after: 15` 及 429 重试策略，所有 fallback 列表为空。应用和网关重试可能叠加；不能把调度器的四次尝试当成上游请求总次数。
+- `.env` 中的并发值不会改写 YAML。修改上限时协调两处配置；cron 与主服务的本地信号量不跨进程共享，仍需保留网关限制。
+
+## 仓库结构
+
+```text
+ai-dev-factory/
+├── .env.example                 # 环境变量模板；真实 .env 不进 Git
+├── requirements.txt
+├── orchestrator/
+│   ├── config.py                # pydantic-settings 配置校验
+│   ├── scheduler.py             # 队列、CLI、worktree、赛马、熔断
+│   ├── bot.py                   # 白名单、控制指令、结构化通知
+│   ├── main.py                  # 单事件循环主入口
+│   ├── daily_review.py          # 独立午间终审进程
+│   └── litellm_config.yaml
+├── templates/                   # AGENTS / SPEC / TASKS / INBOX / MAINTENANCE
+├── deploy/
+│   ├── install.sh
+│   ├── litellm.service
+│   ├── ai-factory.service
+│   └── crontab.example
+└── tests/                       # 配置、调度、Bot、终审、安装器测试
+```
+
+## 从 git clone 到首次需求验证
+
+下面以 Debian/Ubuntu、systemd、应用目录 `/srv/ai-dev-factory`、独立服务用户 `ai-factory` 为例。两个服务模板使用这些固定值；换目录或用户名时必须同步修改服务文件、cron 和配置中的路径。命令里的仓库 URL、邮箱和目标项目路径需要替换为实际值。
+
+### 1. 准备服务账户与系统依赖
+
+准备 Python 3.10+、Git、curl、cron、`flock`（util-linux）、Node.js/npm。Node.js 应使用仍受支持的 LTS；系统软件源版本过旧时先升级。Codex CLI 需要单独安装，不属于 Python requirements。
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements.txt
-cp .env.example .env
-# 编辑 .env，填写密钥、白名单与目标仓库路径。
-pytest
+sudo apt-get update
+sudo apt-get install -y git python3 python3-venv python3-pip curl cron util-linux nodejs npm
+python3 --version
+node --version
+
+# 用户已存在时跳过创建，不要重复修改现有账户。
+sudo useradd --system --user-group --create-home \
+  --home-dir /var/lib/ai-factory --shell /usr/sbin/nologin ai-factory
+sudo install -d -o ai-factory -g ai-factory /srv/ai-dev-factory
+sudo -u ai-factory -H git clone \
+  https://github.com/YOUR_GITHUB_USER/ai-dev-factory.git /srv/ai-dev-factory
 ```
 
-测试使用临时配置与假密钥，无需真实凭据或外部服务。
+私有仓库需先为该服务账户配置访问凭据，不要把 Token 嵌入 clone URL 或服务文件。目标仓库、worktree 目录和项目运行环境也应由该账户拥有。
 
-## 配置使用
-
-```python
-from orchestrator.config import Settings
-
-settings = Settings()  # 从当前工作目录的 .env 读取，进程环境变量优先。
-# 也可用 Settings(_env_file="/absolute/path/to/.env") 指定配置文件。
-```
-
-- 必填：`TELEGRAM_BOT_TOKEN`、`ASTRA_A_KEY`、`ASTRA_B_KEY`、`SOL_KEY`、`TARGET_REPO_PATH`。密钥和路径不得为空。密钥以 SecretStr 存储，默认输出隐藏内容。
-- `ALLOWED_USER_IDS` 支持 `123,456` 或 `[123,456]`，解析为正整数列表；未设置、空值或 `[]` 均表示没有获准用户。无效项使配置加载失败。
-- `LITELLM_BASE_URL` 默认 `http://127.0.0.1:4000/v1`；`WORKTREE_BASE_PATH` 默认 `./worktrees`；`PREVIEW_URL` 可空，否则必须是 HTTP(S) URL。
-- `ASTRA_A_CONCURRENCY`、`ASTRA_B_CONCURRENCY`、`SOL_CONCURRENCY`、`LOCAL_TEST_CONCURRENCY` 默认分别为 `1 / 2 / 3 / 1`，均必须是正整数。调度器读取这些值建立渠道并发信号量和本地测试锁。
-- 相对路径以进程工作目录为基准；配置加载时不检查仓库是否存在；WorktreeManager 在创建 worktree 时校验 Git 仓库与 dev 分支。
-- 仅在显式实例化时读取配置。导入包不会启动任何服务。
-
-## LiteLLM 网关
-
-`orchestrator/litellm_config.yaml` 提供 `astra-a`、`astra-b`、`sol` 三条独立路由，并发上限固定为 `1 / 2 / 3`。应用侧并发环境变量不会改写 YAML；后续调整时需要协调两个配置的上限。
-
-网关重试次数为 4，最小重试等待为 15 秒，明确设置 429 重试策略。所有 fallback 列表为空，严禁 astra-b 自动降级到 sol；后续调用方也不得传入跨路由 fallback。
-
-上游服务尚未指定，因此 `.env.example` 中的 `*_MODEL`、`*_API_BASE` 是占位值，部署前必须替换为实际的供应商模型标识及地址。这六个变量由网关消费，应用配置忽略它们。`*_KEY` 则对应各路由的密钥。
-
-LiteLLM Proxy 由独立部署环境提供，不在本阶段应用依赖内。部署时将这些变量注入网关进程，并挂载该 YAML 作为配置文件。仅创建 `.env` 或实例化 `Settings` 不会把变量导出给其他进程。网关通常使用 `litellm --config orchestrator/litellm_config.yaml --port 4000` 启动；须先完成其独立安装及环境注入。
-
-## 文档模板
-
-将 `templates/` 中的文档复制到目标仓库根目录，按项目实际情况填写：
-
-- `AGENTS.md`：一任务一会话、测试门禁、防测试作弊、三轮熔断和红队规则。
-- `SPEC.md`：范围、需求、约束及可验证验收标准。
-- `TASKS.md`：任务状态、会话关联、基线、失败轮数和验证记录。
-- `INBOX.md`：新需求、问题和待人工决策事项。
-- `MAINTENANCE.md`：环境、排障、回滚和维护记录。
-
-
-## 异步调度器（第二阶段）
-
-`orchestrator/scheduler.py` 提供库接口，由 Telegram 服务入口或其他调用方使用，不在导入时运行任务。
-
-```python
-import asyncio
-from orchestrator.config import Settings
-from orchestrator.scheduler import Alert, Scheduler
-
-async def on_alert(alert: Alert):
-    # 自定义告警示例；主入口已经注入 Telegram 推送。
-    print(alert.task_id, alert.summary, alert.evidence_path)
-
-async def main():
-    scheduler = Scheduler(Settings(), alert_callback=on_alert)
-    worktree = await scheduler.worktrees.create("task-001")
-    result = await scheduler.run_task(
-        worktree,
-        "根据 SPEC.md 实现 TASKS.md 中的 task-001",
-        ["/absolute/path/to/project/.venv/bin/python", "-m", "pytest"],
-        channel="astra-b",
-    )
-    print(result.commit, result.review)
-    # 普通任务留在独立分支，供调用方决定何时合并。
-    # await scheduler.worktrees.merge(worktree, result.commit)
-    # await scheduler.worktrees.cleanup(worktree)
-
-asyncio.run(main())
-```
-
-运行前，目标仓库必须已有 `dev` 分支和基线提交，且 Git 提交身份已配置。需要独立安装 `codex` CLI、部署 LiteLLM 并填写上游配置；默认 CLI provider 使用 Responses API，网关及上游必须支持该接口。测试命令使用参数列表，不经过 shell；worktree 不会自动复制目标仓库的虚拟环境。上面的路径应替换为目标项目实际使用的解释器。
-
-### 渠道与本地资源
-
-- `dispatch(channel, operation)` 接收可重复调用的异步函数。每次重试都可能重新执行操作，调用方应考虑操作幂等性。
-- 三个渠道分别限流；同一渠道所有任务及重试的相邻派发间隔至少 5 秒。CLI 的 stdout/stderr、HTTP 响应状态、HTTP 异常状态和 `RateLimitError` 都可触发 429 处理。
-- 429 最多重试三次，等待 `10 / 30 / 90` 秒，各加 `0–10%` 随机抖动；渠道内其他排队任务也遵守该退避截止时间。退避期间释放渠道并发名额。
-- `astra-b` 触发 429 后降到单并发；已有任务继续完成，新派发等待。连续 600 秒没有渠道错误后，在下一次调度检查时恢复配置上限；期间新的接口、CLI 或本地测试错误重新开始计时。
-- 核心实现只允许 `astra-a` / `astra-b`，重试绝不改用 `sol`。`sol` 仅承担独立红队等显式任务。
-- `run_tests()` 和默认红队阶段共用 `test_lock`。该锁覆盖通过调度器启动的测试，不约束 CLI 私自在实现过程中启动的测试或其他系统进程；需要绝对资源隔离时，应由部署环境提供容器/系统资源限制。
-- 网关自身也有重试配置；真实请求总重试次数可能叠加。本阶段测试验证调度器自身的四次尝试上限。
-
-### CLI 与停止
-
-`run_cli(task_id, channel, prompt, cwd)` 注入该渠道的 `OPENAI_API_KEY` 和网关 `OPENAI_BASE_URL`，并显式指定 CLI provider、路由模型及无交互审批策略。实现阶段使用 `workspace-write`，默认红队使用 `read-only`，密钥不会放入命令行参数。
-
-`await scheduler.stop(task_id)` 取消该任务的排队、退避、CLI、测试及赛马子任务。子进程先收到 TERM，默认 3 秒未退出则 KILL；POSIX 环境会处理整个进程组。停止保留工作区，不触发测试失败计数或破坏现场。Telegram 入口使用 `stop_current()` 停止当前任务并暂停取新任务；SIGINT/SIGTERM 由主入口处理。
-
-### 测试闭环、红队与熔断
-
-`run_task()` 要求本管理器创建的干净 worktree，按“实现 → 测试”执行，测试通过后提交，再自动调用 `sol` 红队。默认红队使用独立 CLI 调用，要求 JSON 格式的显式批准结果；CLI 退出码 0 本身不代表通过。红队拒绝、输出无效或修改候选内容都会阻止交付。可注入异步 `red_team_hook(TaskResult) -> ReviewResult` 接入自定义审查器；钩子在 `sol` 渠道锁和本地测试锁内执行，不应再次获取这些锁。
-
-同一任务连续三次本地测试失败会停止重试，将补丁、最后一次测试日志和 Git 状态写入 `WORKTREE_BASE_PATH/.failures/<task_id>/`，然后在该 worktree 执行 `git reset --mixed HEAD` 和 `git checkout -- .`，清理暂存和未暂存的已跟踪修改。未跟踪文件保留，不执行 `git clean`。随后调用告警回调并抛出 `CircuitOpen`。成功通过测试会清零连续失败数；CLI 或接口错误独立处理，不冒充一次测试失败。若 CLI 或测试擅自改变 HEAD，则停止并保留现场。
-
-失败次数、熔断状态和管理器所有权目前存于内存，同一进程内熔断任务不能再次执行。进程重启后的任务恢复、持久化及人工解除熔断流程属于后续阶段；已有分支和目录不会被自动覆盖或删除。
-
-### `[RACE]` 赛马框架
-
-调用 `run_race(task_id, prompt, test_command, select)` 显式进入赛马流程；机器人对 `[RACE]` 文本的解析尚未实现。默认同时启动 `astra-a` 和 `astra-b`，两个候选从同一 `dev` 提交创建独立分支/worktree，分别完成测试、提交和红队审查。
-
-`select` 是必填异步评审回调，接收通过门禁的 `tuple[RaceCandidate, ...]`（包含结果和完整 Diff），返回获选候选的 `task_id`。评审标准由调用方提供，不以行数等指标自动判定质量。如果仅一条候选成功，仍由回调决定是否选择；全部失败则不合并。
-
-合并只允许目标仓库检出 `dev`、工作区干净、`dev` 仍等于创建时的基线、候选提交未变化，并使用 `--ff-only`。成功后移除通过门禁候选的 worktree，保留分支；失败候选和失败证据保留。返回结果中的 worktree 路径此时可能已清理，提交 ID 仍可用于追溯。若 `dev` 在评审期间改变，则停止合并，要求重新验证。
-
-### 验证范围
-
-测试使用虚拟时钟、`unittest.mock`、真实临时 Git 仓库和本地 Python 子进程，覆盖限流、退避、动态降档/恢复、本地测试锁、停止、熔断、红队门禁与赛马合并。测试不调用真实模型服务，也不替代部署时的 CLI—LiteLLM—上游连通性验证。
-
-
-## Telegram 服务（第三阶段）
-
-先填写 `.env`，准备好目标仓库的 `dev` 分支、Git 提交身份和项目测试环境，然后从本项目根目录运行：
+### 2. 一键初始化 Python 环境并安装 CLI
 
 ```bash
-.venv/bin/python -m orchestrator.main \
-  --test-command /absolute/path/to/target/.venv/bin/python -m pytest
+sudo -u ai-factory -H bash /srv/ai-dev-factory/deploy/install.sh
+sudo -u ai-factory -H npm install --global \
+  --prefix /var/lib/ai-factory/.local @openai/codex
+sudo -u ai-factory -H /var/lib/ai-factory/.local/bin/codex exec --help
 ```
 
-`--test-command` 后的全部参数作为目标项目测试命令，必须放在最后。省略时使用运行服务的 Python 解释器执行 `-m pytest`。服务在同一 asyncio 事件循环内运行 Telegram polling 和调度队列；SIGINT/SIGTERM 会停止 polling、结束当前任务并回收进程，最后关闭 Telegram 客户端。不会再启动一个嵌套的事件循环。
+安装脚本检查解释器版本，创建或复用 `.venv`，在同一次 pip 解析中安装 `requirements.txt` 与 `litellm[proxy]`，再执行 `pip check`。`.env` 仅在不存在时从模板复制；已有内容原样保留，权限设为 `600`。脚本不启动服务、不修改系统账户或 cron，也不会自动提交文件。
 
-所有 Update 先经过白名单过滤，各指令入口也会重复校验 `effective_user.id`。无用户身份或不在 `ALLOWED_USER_IDS` 的更新不产生响应或文件修改。白名单用户需要先在 Telegram 中主动联系机器人，机器人才能向其私聊推送。
+需要指定解释器时使用 `PYTHON_BIN`，例如 `sudo -u ai-factory -H env PYTHON_BIN=/usr/bin/python3.11 bash /srv/ai-dev-factory/deploy/install.sh`。已有虚拟环境版本过旧时，先停止服务并移走旧 `.venv`，再重新初始化。
 
-| 输入 | 行为 |
-| --- | --- |
-| 普通文本 | 带本地时区时间戳、任务 ID 和用户 ID 追加到目标仓库 `INBOX.md`，再入队；返回等待队列长度，不计当前任务 |
-| `同意` / `确认` | 放行当前等待确认的方案；确认只消费一次，重复确认不会创建新任务 |
-| `/status` | 返回 `TASKS.md`、队列和暂停状态、各渠道活跃数/当前上限、最近三条提交 |
-| `/pause` | 暂停取新任务，当前任务继续运行 |
-| `/resume` | 恢复消费等待队列 |
-| `/stop` | 停止当前任务的 CLI/测试/等待确认，回收子进程并保持暂停；保留后续队列及工作现场 |
-
-默认消费者按 FIFO 逐项处理：推送执行方案 → 等待任一白名单用户确认 → 从 `dev` 创建独立 worktree → `astra-b` 实现及测试 → 提交后由 `sol` 红队审查 → 推送交付分支、提交和 `PREVIEW_URL`。待确认期间仍可收新消息和执行控制指令。不同实现策略可以通过 `Scheduler.serve(handler)` 注入；只允许一个消费者。
-
-普通任务交付保留独立分支，当前入口不会自动把它合入 `dev`；需要调用上一阶段的合并接口或经过项目整合流程。机器人写入的 `INBOX.md` 是用户输入记录，不会被自动提交；工作区有未提交文件时应先妥善处理，避免违反调度器的合并门禁。午间终审仅处理已经位于 `dev` 上的提交。
-
-队列、待确认回调和失败计数目前保存在进程内存中。`INBOX.md` 追加记录会保留，但服务重启不会自动重放历史消息，以免重复执行已交付需求；需要恢复的需求应重新入队。`[RACE]` 的双路框架仍由 `run_race(..., select=...)` 显式调用，当前默认消费者不解析该前缀。
-
-`TelegramBot.send_milestone(text)` 可直接接收文本，也可接收 `Milestone` 或调度器的 `Alert`。结构化类型为方案待确认、单任务交付、三轮熔断告警和午间终审报告；消息按 Telegram 长度限制分片并发送到去重后的白名单用户，单个用户发送失败不会跳过其他用户。主入口直接把该方法注入 `scheduler.alert_callback`。
-
-## 每日午间终审
-
-可手动启动独立进程验证配置：
+### 3. 填写 .env
 
 ```bash
-.venv/bin/python -m orchestrator.daily_review
+sudo -u ai-factory nano /srv/ai-dev-factory/.env
 ```
 
-配置 crontab 示例（由部署者添加，项目不会自行修改系统 crontab）：
+必须填写：
 
-```cron
-# 使用支持 CRON_TZ 的 cron；否则将系统时区设为预期时区。
-CRON_TZ=America/New_York
-30 12 * * * cd /srv/ai-dev-factory && /srv/ai-dev-factory/.venv/bin/python -m orchestrator.daily_review >> /srv/ai-dev-factory/daily_review.log 2>&1
+- `TELEGRAM_BOT_TOKEN`：从 BotFather 获取。
+- `ALLOWED_USER_IDS`：获准用户的 Telegram 数字 ID，推荐逗号分隔，如 `123456789,987654321`；不是用户名或群聊 ID。
+- `ASTRA_A_KEY`、`ASTRA_B_KEY`、`SOL_KEY`：三个上游渠道密钥。
+- `ASTRA_A_MODEL` / `ASTRA_A_API_BASE`、`ASTRA_B_MODEL` / `ASTRA_B_API_BASE`、`SOL_MODEL` / `SOL_API_BASE`：真实供应商模型标识及 API 地址，不能保留模板中的占位值。OpenAI 兼容上游模型标识一般采用 `openai/<真实模型名>`。
+- `TARGET_REPO_PATH=/srv/target-repo` 和 `WORKTREE_BASE_PATH=/srv/ai-dev-factory/worktrees`：建议使用绝对路径。
+- `LITELLM_BASE_URL=http://127.0.0.1:4000/v1`：与网关监听地址一致。
+- `PREVIEW_URL`：交付通知展示的预览链接；无预览部署时可留空。系统不会自动部署预览站点。
+
+保留 `LOCAL_TEST_CONCURRENCY=1`。渠道默认并发为 `ASTRA_A_CONCURRENCY=1`、`ASTRA_B_CONCURRENCY=2`、`SOL_CONCURRENCY=3`。
+
+`.env` 同时供 pydantic-settings 和 systemd `EnvironmentFile` 使用：采用一行一个 `KEY=value`，不加 `export`，不使用 `$HOME`、`${VAR}`、`~` 或 shell 命令替换；复杂值用引号包裹。环境变量优先于 `.env`，相对路径以进程工作目录为准。不要 `source .env`，也不要把配置值写入命令行参数。
+
+下面的检查只验证应用字段，不输出密钥；上游模型名和连通性需要后续验证：
+
+```bash
+sudo -u ai-factory -H /srv/ai-dev-factory/.venv/bin/python -c \
+  'from orchestrator.config import Settings; Settings(_env_file="/srv/ai-dev-factory/.env"); print("configuration OK")'
 ```
 
-脚本读取本地仓库的 `main` / `dev` 快照，不执行远端 fetch 或 push。过去 24 小时内有尚未合入 `main` 的 `dev` 提交时，通过 LiteLLM `/chat/completions` 调用 `astra-a`，对照已提交的 `main:SPEC.md` 和 `dev:SPEC.md` 审查完整的 `main..dev` Diff。24 小时窗口用于判断是否有新活动，审查完整待合并差异是为了覆盖更早的未合入变更；不会静默截断大 Diff。
+### 4. 准备目标仓库与测试环境
 
-仅接受明确的 JSON 布尔 `approved=true` 和非空摘要。打回、模型调用失败、无效输出、缺失 SPEC、过大输入或分支分叉时不合并。通过后重新核对两条分支 SHA，要求主分支工作区干净，并将获批的 `dev` SHA 以 `--ff-only` 合入 `main`；无法快进时需先人工整合并重新验证。
+目标仓库需要已提交的 `main` 和 `dev` 分支、有效的 `SPEC.md`、测试，以及 Git 提交身份。以下以已有 Python 项目的 `main` 为起点：
 
-若 `main` 已在某个 worktree 检出，则在该干净 worktree 中合并；否则创建临时 `main` worktree，完成后安全移除。不会切换正在开发的 `dev` 工作区，不使用强制清理。审查通过/打回、无新提交以及运行异常都会通过 Telegram Bot API 推送给白名单用户。通知失败会返回非零退出状态，并保留“合并是否已完成”的信息；不会因通知失败回滚已经完成的合并。
+```bash
+sudo install -d -o ai-factory -g ai-factory /srv/target-repo
+sudo -u ai-factory -H git clone YOUR_TARGET_REPOSITORY_URL /srv/target-repo
+sudo -u ai-factory -H git -C /srv/target-repo config user.name 'AI Factory'
+sudo -u ai-factory -H git -C /srv/target-repo config user.email 'YOUR_COMMIT_EMAIL'
+sudo -u ai-factory -H cp --no-clobber /srv/ai-dev-factory/templates/*.md /srv/target-repo/
+```
 
-终审与常驻服务是独立进程，本地信号量不跨进程共享，网关仍需保持 `astra-a` 的并发上限。终审是模型架构与安全审查，不执行项目测试，`dev` 上的变更仍须先通过项目测试和红队门禁。
+按项目实际情况完善模板，尤其是需求、验收条件和测试命令。检查 Diff 后把这些文档提交到 `main`，再创建 `dev`；已有分支或文件应保留并合并所需约定，不要覆盖历史。仓库默认分支不是 `main` 时，先按项目约定准备 `main`。
 
-新增测试位于 `tests/test_bot.py` 和 `tests/test_daily_review.py`，所有 Telegram、LiteLLM、Git 和 CLI 外部调用都使用 Mock；仅在临时目录验证文档追加。全量测试仍包含上一阶段真实临时 Git 仓库和本地子进程测试。
+```bash
+# 新项目尚无 dev 时，在已经提交文档的 main 上执行：
+sudo -u ai-factory -H git -C /srv/target-repo switch -c dev
+# 已有 dev 则使用：git -C /srv/target-repo switch dev
+
+# Python 项目测试环境示例；其他技术栈使用自己的安装和测试命令。
+sudo -u ai-factory -H python3 -m venv /var/lib/ai-factory/target-venv
+sudo -u ai-factory -H /var/lib/ai-factory/target-venv/bin/python -m pip install \
+  -r /srv/target-repo/requirements.txt pytest
+sudo -u ai-factory -H sh -c \
+  'cd /srv/target-repo && /var/lib/ai-factory/target-venv/bin/python -m pytest'
+```
+
+确认基线测试通过后再交给自动化。worktree 不会复制目标仓库的虚拟环境；测试命令必须能在每个独立 worktree 中运行。
+
+### 5. 安装并启用 systemd 服务
+
+```bash
+sudo install -m 644 /srv/ai-dev-factory/deploy/litellm.service \
+  /srv/ai-dev-factory/deploy/ai-factory.service /etc/systemd/system/
+sudo systemctl daemon-reload
+```
+
+主服务默认用应用解释器执行 `python -m pytest`。目标项目有独立环境时，使用 `sudo systemctl edit ai-factory.service` 写入以下 override；第一条空的 `ExecStart=` 用于清除原命令：
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/srv/ai-dev-factory/.venv/bin/python -m orchestrator.main --test-command /var/lib/ai-factory/target-venv/bin/python -m pytest
+```
+
+然后启动：
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now litellm.service
+curl --fail --silent --show-error http://127.0.0.1:4000/health/liveliness
+sudo systemctl enable --now ai-factory.service
+sudo systemctl status litellm.service ai-factory.service --no-pager
+sudo journalctl -u litellm.service -u ai-factory.service -n 100 --no-pager
+```
+
+网关只监听 `127.0.0.1:4000`，不要把这个无额外网关认证的端口暴露到公网。健康检查只验证代理存活；默认 CLI 使用 Responses API，终审使用 Chat Completions 和 JSON Schema 输出，真实网关及上游必须支持相应接口。
+
+模板采用单个 LiteLLM worker、`Restart=always`、`RestartSec=5` 和开机启用。主服务通过 `Wants`/`After` 排在网关后启动，但启动顺序不代表上游已就绪。首次部署先确认网关健康，配置有误时查看日志修复，避免一直重启。
+
+systemd 使用自己的 PATH，模板已包含 Codex 的安装目录。SIGINT/SIGTERM 会触发应用退出和 CLI 回收；45 秒后仍未结束时 systemd 清理整个服务 cgroup。进程意外退出可以自动重启，进程内部无响应并不等于退出，当前没有 watchdog 心跳。
+
+### 6. 在 Telegram 验证首个需求
+
+1. 使用白名单中的账号打开机器人并先发送 `/start` 建立私聊；当前没有 `/start` 业务回复，随后发送 `/status` 检查状态。
+2. 确认能看到 `TASKS.md`、渠道活跃数和最近三条提交。非白名单账号发送消息应无回复、无入队。
+3. 发送一个小需求，例如“根据 SPEC.md 补充输入边界校验及回归测试”。应收到“已入队（当前排队数：X）”和待确认方案，目标仓库 `INBOX.md` 应有带时间戳的记录。
+4. 回复“同意”或“确认”。服务从 `dev` 创建独立 worktree，执行 `astra-b` 实现、测试、提交与 `sol` 红队；通过后推送分支、提交和预览链接。
+5. 用 `/pause` 验证暂停取新任务、`/resume` 验证恢复。确需终止当前任务时使用 `/stop`；它会停止 CLI/测试并保持暂停，后续队列保留。
+
+普通交付保留在独立分支，不会自动合入 `dev`。将已验收的成果整合到 `dev` 后，午间终审才会处理它。机器人写入的 `INBOX.md` 不会自动提交；整合前应处理好工作区修改。
+
+## 每天 12:30 的午间终审
+
+参考 `deploy/crontab.example`，使用 `sudo crontab -u ai-factory -e` 将其中配置合并到服务用户的 crontab，保留已有任务。示例是用户级 crontab，不带用户名字段，采用 `flock` 防止重叠执行，日志写到 `/srv/ai-dev-factory/daily_review.log`。
+
+确认 cron 服务已启动，例如 Debian/Ubuntu 使用 `sudo systemctl enable --now cron`。示例时区为 `America/New_York`；`CRON_TZ` 需要 cron 实现支持。不支持时按系统/cron 守护进程时区调度，应核对 `timedatectl` 和服务器时区。仅给命令设置 `TZ` 并不会改变不支持 `CRON_TZ` 的 cron 调度时间。
+
+手动执行也会在获批后合并，请在准备好验收条件后运行：
+
+```bash
+sudo -u ai-factory -H sh -c \
+  'cd /srv/ai-dev-factory && .venv/bin/python -m orchestrator.daily_review'
+```
+
+脚本只读取本地 `main` / `dev`，不自动 fetch/push。过去 24 小时有未合入的 `dev` 提交时，向 `astra-a` 提交完整 `main..dev` Diff，以及两条分支已提交的 SPEC。24 小时窗口用于判断新活动，完整 Diff 用于覆盖更早的待合并变更。
+
+仅接受明确的布尔 `approved=true` 和非空摘要。通过后复核两个 SHA、要求 `main` 工作区干净并以 `--ff-only` 合入获批快照；分支变化、分叉、无效输出、缺失 SPEC 或超大输入都会停止合并。`main` 未检出时使用临时 worktree，不切换正在开发的 `dev` 工作区。
+
+通过、打回、无新提交和异常均推送 Telegram；通知失败不回滚已完成的合并，错误中保留合并状态。终审不会执行项目测试，`dev` 变更仍须事先通过测试和红队门禁。应定期轮转终审日志，避免长期追加占满磁盘；服务日志由 journald 管理。
+
+## 小内存服务器：1.5 核 / 4 GB
+
+保持 `LOCAL_TEST_CONCURRENCY=1`，不要在测试命令中另开大量并行 worker。这个锁仅控制调度器启动的测试和红队阶段，不限制 CLI 自行执行的命令、cron 或其他进程。必要时将 `ASTRA_B_CONCURRENCY` 和 `SOL_CONCURRENCY` 都降至 1，并同步调整网关 YAML，再重启两个服务。
+
+先用 `free -h`、`swapon --show` 和 `df -h /` 检查内存、已有 Swap 与磁盘空间。没有 Swap 时，可在支持普通 swapfile 的文件系统（如 ext4）上配置 2 GiB；Btrfs 等文件系统应使用对应发行版的配置方法。下列命令只在 `/swapfile` 不存在时创建，不覆盖现有文件：
+
+```bash
+sudo test ! -e /swapfile && \
+  sudo dd if=/dev/zero of=/swapfile bs=1M count=2048 conv=excl status=progress && \
+  sudo chmod 600 /swapfile && \
+  sudo mkswap /swapfile && \
+  sudo swapon /swapfile
+swapon --show
+free -h
+```
+
+确认启用成功后，用 `sudoedit /etc/fstab` 添加一次以下条目，避免重复追加：
+
+```fstab
+/swapfile none swap sw 0 0
+```
+
+Swap 用来缓冲内存峰值，不能替代物理内存或提高测试速度。安装器不会自动修改 Swap、内核参数或系统内存限制。
+
+## 运行约定与接口
+
+- `Settings()` 显式读取当前工作目录 `.env`，支持 `_env_file=` 指定路径；导入模块无启动副作用。白名单为空时没有任何获准用户，无效配置加载即报错。
+- `Scheduler.enqueue(QueuedTask(...))` / `serve(handler)` 提供单消费者 FIFO 队列。`pause()` 不打断当前任务，`stop_current()` 停止当前任务并暂停。
+- `run_task(worktree, prompt, test_command)` 要求干净且归本管理器所有的 worktree。连续三次测试失败将保存补丁/日志，执行 `git reset --mixed HEAD` 和 `git checkout -- .`，回调告警并熔断；未跟踪文件保留，不执行 `git clean`。
+- 默认红队使用独立 `sol` CLI 和结构化批准结果；退出码 0 不代表批准，审查后修改了候选内容也不能交付。`red_team_hook` 可替换审查器，但在渠道锁/测试锁内执行，不能重复获取这些锁。
+- `run_race(task_id, prompt, test_command, select)` 同时运行两个 Astra 候选，由异步 `select` 根据通过门禁候选的完整 Diff 返回任务 ID，再尝试安全快进合并。默认 Telegram 消费者不解析 `[RACE]` 前缀，赛马框架需显式接入。
+- `send_milestone()` 接收文本、`Milestone` 或 `Alert`，支持方案待确认、单任务交付、三轮熔断告警、午间终审报告。消息分片、去重后仅向白名单推送。
+
+当前的队列、待确认回调和熔断计数存于内存；systemd 重启不会恢复执行状态，也不会自动重放 `INBOX.md`。重启后先查看 `/status`、INBOX 与 worktree，确认未完成需求再重新入队，避免重复执行。失败现场和历史分支不会被自动覆盖或删除。
+
+## 验证、维护与安全交付
+
+```bash
+cd /srv/ai-dev-factory
+.venv/bin/python -m pytest -q
+.venv/bin/python -m pip check
+bash -n deploy/install.sh
+# 在具备 systemd 且已安装依赖的服务器上检查 unit：
+systemd-analyze verify deploy/litellm.service deploy/ai-factory.service
+```
+
+测试使用 Mock 网络、可控时钟、临时文件和临时 Git 仓库/本地子进程，不调用真实 Telegram 或模型服务。安装器测试使用模拟解释器，不安装系统服务。部署时仍需完成前述真实网关与 Telegram 验证。
+
+修改 `.env` 后执行 `sudo systemctl restart litellm.service ai-factory.service`，让 systemd 重新读取环境。升级应用前先暂停任务、查看状态并停止主服务；检查待确认方案和未完成 worktree 后再更新依赖、运行测试、启动服务。
+
+`.gitignore` 忽略 `.env`、日志、`.venv/`、`worktrees/` 和测试缓存；这些规则不能阻止 `git add -f`。提交前检查：
+
+```bash
+git status --short
+git ls-files
+git ls-files -- .env '*.log' '.venv/*' 'worktrees/*'
+git diff --cached --check
+```
+
+真实密钥只放在未跟踪的 `.env` 中，权限应为 `600`；不要打印配置、提交服务账户凭据或在 Git 远端 URL 中嵌入 Token。测试中的 `*-test-secret`、`test-*-key` 和模拟 Bot Token 是固定假数据。若曾误提交真实凭据，删除文件不能撤销泄漏，应先轮换凭据并处理历史。

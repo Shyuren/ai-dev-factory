@@ -1,0 +1,30 @@
+[Unit]
+Description=AI Dev Factory Telegram bot and scheduler
+Wants=network-online.target litellm.service
+After=network-online.target litellm.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=ai-factory
+Group=ai-factory
+WorkingDirectory=/srv/ai-dev-factory
+EnvironmentFile=/srv/ai-dev-factory/.env
+Environment=PYTHONUNBUFFERED=1
+Environment=PATH=/srv/ai-dev-factory/.venv/bin:/var/lib/ai-factory/.local/bin:/usr/local/bin:/usr/bin:/bin
+# 默认测试命令为当前解释器 -m pytest；目标项目有独立环境时按 README 添加 ExecStart override。
+ExecStart=/srv/ai-dev-factory/.venv/bin/python -m orchestrator.main
+Restart=always
+RestartSec=5
+# 先向主进程发 SIGTERM，让应用回收 CLI；到期后 systemd 清理整个 cgroup。
+TimeoutStopSec=45
+KillMode=mixed
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ai-factory
+
+[Install]
+WantedBy=multi-user.target
