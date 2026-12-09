@@ -7,11 +7,12 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 import json
 import logging
 from pathlib import Path
 import tempfile
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -173,9 +174,11 @@ class DailyReviewer:
         return cleanup_warning
 
     async def run(self, *, now: datetime | None = None) -> ReviewReport:
-        now = now or datetime.now(timezone.utc)
+        review_zone = ZoneInfo("Asia/Shanghai")
+        now = now or datetime.now(review_zone)
         if now.tzinfo is None:
             raise ValueError("now 必须包含时区")
+        now = now.astimezone(review_zone)
         main = dev = ""
         try:
             main = (await self.git("rev-parse", "--verify", "refs/heads/main^{commit}")).stdout.strip()

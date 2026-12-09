@@ -36,6 +36,7 @@ class Settings(BaseSettings):
     astra_a_cooldown_seconds: int = Field(default=1800, gt=0)
     daily_review_fallback_to_astra_b: bool = True
     inbox_file_path: Path = Path("/var/lib/ai-factory/state/INBOX.md")
+    auto_enqueue_inbox: bool = True
     auto_merge_to_dev: bool = True
     target_repo_path: Path
     worktree_base_path: Path = Path("worktrees")
@@ -99,7 +100,6 @@ class Settings(BaseSettings):
     @classmethod
     def parse_optional_url(cls, value: Any) -> Any:
         return None if isinstance(value, str) and not value.strip() else value
-
 
     @model_validator(mode="after")
     def validate_inbox_location(self) -> Settings:

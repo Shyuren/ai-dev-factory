@@ -7,7 +7,6 @@ import asyncio
 from contextlib import AsyncExitStack
 import logging
 import json
-import shlex
 import signal
 import sys
 from typing import Sequence
@@ -70,13 +69,6 @@ async def judge_race(
 async def process_request(
     request: QueuedTask, scheduler: Scheduler, bot: TelegramBot, test_command: Sequence[str],
 ) -> None:
-    mode = "双路赛马模式：两个独立 worktree，固定使用 astra-b / astra-b" if request.race else "普通模式：独立 worktree，使用 astra-b"
-    merge_plan = "门禁通过后快进合入 dev；分支变化则保留现场。" if request.race or scheduler.config.auto_merge_to_dev else "交付独立分支，不自动合并。"
-    await bot.wait_for_approval(
-        f"任务：{request.task_id}\n需求：\n{request.prompt}\n\n"
-        f"执行方案：{mode}。运行 {shlex.join(test_command)}，通过后提交并交给 sol 红队审查。"
-        f"连续三轮测试失败将熔断。{merge_plan}"
-    )
     if request.race:
         reason = ""
 

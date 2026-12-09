@@ -22,7 +22,7 @@ model_list:
 
 router_settings:
   num_retries: 0
-  # 限流后仅在原模型路由内重试；禁止 astra-b 自动降级到 sol。
+  # 网关不重试或切换路由；退避与终审同级回退由应用负责。
   fallbacks: []
   context_window_fallbacks: []
   content_policy_fallbacks: []

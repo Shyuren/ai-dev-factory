@@ -1,4 +1,4 @@
-"""Telegram 异步交互层；所有入口先校验白名单，不在 handler 内执行开发任务。"""
+"""Telegram INBOX 收集、应急控制与单向播报；开发任务由后台队列执行。"""
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ from datetime import datetime
 from enum import Enum
 import logging
 import os
-from typing import Awaitable, Callable
 from uuid import uuid4
 
 from telegram import Update
@@ -24,10 +23,9 @@ logger = logging.getLogger(__name__)
 
 
 class MilestoneKind(str, Enum):
-    PLAN = "方案待确认"
     DELIVERY = "单任务交付"
     CIRCUIT = "3 轮熔断告警"
-    DAILY_REVIEW = "午间终审报告"
+    DAILY_REVIEW = "终审报告"
 
 
 @dataclass(frozen=True)
@@ -51,8 +49,6 @@ def format_milestone(message: str | Milestone | Alert, config: Settings) -> str:
     if message.task_id:
         parts.append(f"任务：{message.task_id}")
     parts.append(message.text)
-    if message.kind == MilestoneKind.PLAN:
-        parts.append("回复“同意”或“确认”放行。")
     if message.kind == MilestoneKind.DELIVERY:
         preview = message.preview_url or config.preview_url
         parts.append(f"预览：{preview}" if preview else "预览：未配置 PREVIEW_URL")
@@ -87,8 +83,6 @@ class TelegramBot:
             .concurrent_updates(False).build()
         )
         self._inbox_lock = asyncio.Lock()
-        self._approval_lock = asyncio.Lock()
-        self._pending_approval: Callable[[], Awaitable[None]] | None = None
         self.application.add_handler(TypeHandler(Update, self.guard), group=-100)
         for name, handler in (
             ("status", self.status), ("pause", self.pause),
@@ -123,29 +117,27 @@ class TelegramBot:
         text = update.effective_message.text
         if not text or not text.strip():
             return
-        if text.strip() in {"同意", "确认"}:
-            async with self._approval_lock:
-                callback = self._pending_approval
-                self._pending_approval = None
-            if callback is None:
-                await self._reply(update, "当前没有等待确认的方案。")
-            else:
-                await callback()
-                await self._reply(update, "方案已确认，已放行。")
+        if text.lstrip().startswith("/"):
             return
         race = text.lstrip().upper().startswith("[RACE]")
         prompt = text.lstrip()[6:].strip() if race else text
         if not prompt.strip():
             await self._reply(update, "请在 [RACE] 后填写需求内容。")
             return
-        request = QueuedTask(f"tg-{uuid4().hex[:16]}", prompt, update.effective_user.id, race=race)
-        timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
+        now = datetime.now().astimezone()
+        task_id = f"inbox-{now:%Y%m%d-%H%M%S}-{uuid4().hex[:16]}"
+        request = QueuedTask(task_id, prompt, update.effective_user.id, race=race)
+        timestamp = now.isoformat(timespec="seconds")
         entry = f"\n## {timestamp} | {request.task_id} | 用户 {request.user_id}\n\n"
+        entry += f"模式：{'赛马' if race else '普通'}\n\n"
         entry += "\n".join(f"> {line}" for line in text.splitlines()) + "\n"
         async with self._inbox_lock:
             await asyncio.to_thread(self._append_inbox, entry)
-            count = await self.scheduler.enqueue(request)
-        await self._reply(update, f"已入队（当前排队数：{count}）")
+            count = (await self.scheduler.enqueue(request) if self.config.auto_enqueue_inbox
+                     else self.scheduler.pending_count)
+        outcome = "已入队" if self.config.auto_enqueue_inbox else "仅收集，未入队"
+        mode = "赛马（astra-b / astra-b）" if race else "普通"
+        await self._reply(update, f"已收集：{task_id}\n模式：{mode}；{outcome}；当前排队数：{count}")
 
     def _append_inbox(self, entry: str) -> None:
         path = self.config.inbox_file_path
@@ -155,6 +147,8 @@ class TelegramBot:
         fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "a", encoding="utf-8") as stream:
             stream.write(entry)
+            stream.flush()
+            os.fsync(stream.fileno())
 
     async def status(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self.authorized(update):
@@ -195,33 +189,6 @@ class TelegramBot:
             return
         stopped = await self.scheduler.stop_current()
         await self._reply(update, "当前任务已停止，调度已暂停。" if stopped else "当前没有运行中的任务，调度已暂停。")
-
-    async def request_approval(self, text: str, callback: Callable[[], Awaitable[None]]) -> None:
-        async with self._approval_lock:
-            if self._pending_approval is not None:
-                raise RuntimeError("已有等待确认的方案")
-            self._pending_approval = callback
-        try:
-            await self.send_milestone(Milestone(MilestoneKind.PLAN, text))
-        except BaseException:
-            async with self._approval_lock:
-                if self._pending_approval is callback:
-                    self._pending_approval = None
-            raise
-
-    async def wait_for_approval(self, text: str) -> None:
-        approved = asyncio.Event()
-
-        async def release():
-            approved.set()
-
-        try:
-            await self.request_approval(text, release)
-            await approved.wait()
-        finally:
-            async with self._approval_lock:
-                if self._pending_approval is release:
-                    self._pending_approval = None
 
     async def send_milestone(self, text: str | Milestone | Alert) -> None:
         rendered = redact_secrets(format_milestone(text, self.config), self.config)

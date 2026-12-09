@@ -73,6 +73,16 @@ def _is_rate_limit(value: Any) -> bool:
     return bool(RATE_LIMIT.search(text))
 
 
+def _astra_a_access_denied(value: Any) -> bool:
+    response = getattr(value, "response", None)
+    status = getattr(response, "status_code", None) or getattr(value, "status_code", 0)
+    if status in (401, 403):
+        return True
+    return isinstance(value, ProcessResult) and bool(re.search(
+        r"\b(?:401|403)\b", value.stdout + "\n" + value.stderr,
+    ))
+
+
 def _astra_a_retryable(value: Any) -> bool:
     if _is_rate_limit(value):
         return True
@@ -518,10 +528,16 @@ class Scheduler:
                     try:
                         result = await operation()
                     except Exception as exc:
+                        if _astra_a_access_denied(exc):
+                            self.astra_a_policy.trip()
+                            raise AstraAUnavailable("astra-a 访问被拒绝，停止重试并进入冷却") from exc
                         if not _astra_a_retryable(exc):
                             await gate.error()
                             raise
                     else:
+                        if _astra_a_access_denied(result):
+                            self.astra_a_policy.trip()
+                            raise AstraAUnavailable("astra-a 访问被拒绝，停止重试并进入冷却")
                         if not _astra_a_retryable(result):
                             return result
                     await gate.error()

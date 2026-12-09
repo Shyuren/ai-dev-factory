@@ -1,4 +1,4 @@
-"""午间终审测试：所有 Git 和 HTTP 调用均使用 Mock。"""
+"""终审测试：所有 Git 和 HTTP 调用均使用 Mock。"""
 
 from datetime import datetime, timezone
 import json
@@ -126,6 +126,7 @@ async def test_approved_review_merges_pinned_dev_and_notifies_whitelist(setup_re
         assert secret.get_secret_value() not in json.dumps(request.kwargs)
     payload = json.loads(request.kwargs["json"]["messages"][1]["content"])
     assert payload["full_diff"] == state.diff and "older backlog" in payload["full_diff"]
+    assert payload["review_time"] == "2026-12-09T01:30:00+08:00"
     assert payload["dev_spec"] == state.spec
     assert "Do not weaken security" in payload["approved_main_spec"]
     git_calls = [call.args[1:] for call in scheduler.worktrees.git.call_args_list]
@@ -425,3 +426,22 @@ def test_cron_windows_are_shanghai_and_not_health_probes():
     assert "30 12,16,21 * * *" in cron
     assert "orchestrator.daily_review" in cron
     assert "curl" not in cron
+
+
+@pytest.mark.parametrize("status", [401, 403])
+async def test_direct_access_denied_falls_back_without_retry(setup_review, remote_config, status):
+    reviewer, state, scheduler, client = setup_review
+    actual, delays, _ = with_real_scheduler(reviewer, scheduler, remote_config)
+    original = client.post.side_effect
+
+    async def post(url, **kwargs):
+        if url.startswith("https://astra.example/"):
+            return httpx.Response(status, request=httpx.Request("POST", url))
+        return await original(url, **kwargs)
+
+    client.post.side_effect = post
+    report = await reviewer.run(now=NOW)
+    assert report.status == "merged" and "astra-b 同级回退" in report.summary
+    assert [call.kwargs["json"]["model"] for call in model_calls(client)] == ["upstream-astra", "astra-b"]
+    assert not delays and actual.astra_a_policy.path.exists()
+    assert actual.channels["sol"].last_dispatch is None

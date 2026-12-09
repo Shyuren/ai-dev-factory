@@ -918,7 +918,7 @@ async def test_astra_a_backoff_20_60_success_does_not_trip(config, clock):
     assert not scheduler.astra_a_policy.path.exists()
 
 
-@pytest.mark.parametrize("status", [400, 401, 403, 404])
+@pytest.mark.parametrize("status", [400, 404])
 async def test_astra_a_permanent_http_error_is_not_retried(config, clock, status):
     request = httpx.Request("POST", "https://astra.example")
     error = httpx.HTTPStatusError("invalid", request=request, response=httpx.Response(status, request=request))
@@ -998,7 +998,6 @@ async def test_main_auto_merge_in_real_git_or_preserves_diverged_branch(schedule
     from orchestrator.main import process_request
     from orchestrator.scheduler import QueuedTask
     bot = Mock()
-    bot.wait_for_approval = AsyncMock()
     bot.send_milestone = AsyncMock()
 
     async def implement(task_id, channel, prompt, cwd, **kwargs):
@@ -1032,3 +1031,102 @@ async def test_main_auto_merge_in_real_git_or_preserves_diverged_branch(schedule
         assert not (scheduler.config.worktree_base_path / "auto").exists()
         assert (repo / "app.py").read_text() == "VALUE = 42\n"
     assert git(repo, "status", "--porcelain") == ""
+
+
+@pytest.mark.parametrize("kind", ["http_exception", "http_response", "cli"])
+@pytest.mark.parametrize("status", [401, 403])
+async def test_astra_a_access_denied_immediately_cools_down(config, clock, kind, status):
+    from orchestrator.astra_policy import AstraAUnavailable
+    response = httpx.Response(status, request=httpx.Request("POST", "https://astra.example"))
+    failure = {
+        "http_exception": httpx.HTTPStatusError("denied", request=response.request, response=response),
+        "http_response": response,
+        "cli": ProcessResult(1, stderr=f"HTTP {status}"),
+    }[kind]
+    scheduler = Scheduler(config, clock=clock, wall_clock=clock, sleep=clock.sleep)
+    operation = AsyncMock(side_effect=[failure])
+    with pytest.raises(AstraAUnavailable, match="访问被拒绝"):
+        await scheduler.dispatch("astra-a", operation)
+    with pytest.raises(AstraAUnavailable, match="冷却中"):
+        await scheduler.dispatch("astra-a", operation)
+    operation.assert_awaited_once()
+    assert not clock.delays
+
+
+@pytest.mark.parametrize("race", [False, True])
+async def test_telegram_inbox_to_real_git_delivery_without_confirmation(scheduler, monkeypatch, race):
+    from types import SimpleNamespace
+    from orchestrator import main
+    from orchestrator.bot import TelegramBot
+
+    scheduler.config.allowed_user_ids = [101]
+    app = Mock()
+    app.bot.send_message = AsyncMock()
+    bot = TelegramBot(scheduler.config, scheduler, application=app)
+    incoming = SimpleNamespace(
+        effective_user=SimpleNamespace(id=101),
+        effective_message=SimpleNamespace(text="[rAcE]需求" if race else "需求", reply_text=AsyncMock()),
+    )
+    both_started = asyncio.Event()
+    started = set()
+
+    async def implement(task_id, channel, prompt, cwd, **kwargs):
+        assert channel == "astra-b"
+        started.add(task_id)
+        if race:
+            if len(started) == 2:
+                both_started.set()
+            await asyncio.wait_for(both_started.wait(), 2)
+        (cwd / "app.py").write_text(f"VALUE = {3 if task_id.endswith('-r2') else 2}\n")
+        return ProcessResult(0)
+
+    async def judge(url, **kwargs):
+        assert url == "http://127.0.0.1:4000/v1/chat/completions"
+        body = kwargs["json"]
+        assert body["model"] == "astra-b"
+        assert body["response_format"]["json_schema"]["strict"] is True
+        candidates = json.loads(body["messages"][1]["content"])
+        assert len(candidates) == 2
+        assert scheduler.red_team_hook.await_count == 2
+        assert "+VALUE = 2" in candidates[0]["diff"]
+        assert "+VALUE = 3" in candidates[1]["diff"]
+        return httpx.Response(200, request=httpx.Request("POST", url), json={
+            "choices": [{"message": {"content": json.dumps({
+                "task_id": candidates[1]["task_id"], "reason": "选择第二份已验证实现",
+            })}}],
+        })
+
+    client = Mock()
+    client.post = AsyncMock(side_effect=judge)
+    context = AsyncMock()
+    context.__aenter__.return_value = client
+    monkeypatch.setattr(main.httpx, "AsyncClient", Mock(return_value=context))
+    scheduler._cli = AsyncMock(side_effect=implement)
+    completed = asyncio.Event()
+    errors = AsyncMock()
+
+    async def handle(request):
+        assert request.task_id in scheduler.config.inbox_file_path.read_text()
+        assert git(scheduler.config.target_repo_path, "status", "--porcelain") == ""
+        await main.process_request(request, scheduler, bot,
+            [sys.executable, "-B", "-c", "from app import VALUE; assert VALUE >= 2"])
+        completed.set()
+
+    worker = asyncio.create_task(scheduler.serve(handle, on_error=errors))
+    try:
+        await bot.on_text(incoming, None)
+        await asyncio.wait_for(completed.wait(), 5)
+        errors.assert_not_awaited()
+        repo = scheduler.config.target_repo_path
+        assert (repo / "app.py").read_text() == f"VALUE = {3 if race else 2}\n"
+        assert git(repo, "status", "--porcelain") == ""
+        assert not (repo / "INBOX.md").exists()
+        assert not scheduler.worktrees._managed
+        assert scheduler._cli.await_count == (2 if race else 1)
+        assert client.post.await_count == (1 if race else 0)
+        assert scheduler.channels["astra-a"].last_dispatch is None
+        app.bot.send_message.assert_awaited_once()
+        assert "已快进合入 dev" in app.bot.send_message.call_args.kwargs["text"]
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
